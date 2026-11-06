@@ -414,7 +414,7 @@ The server matches a mount to a client by **exact IP address**, and it maps
 
 | Field | Value | Why |
 |---|---|---|
-| IP/Host | The remote box's **IP address**, the same address NetPaste connections come from (not a hostname) | The server compares the mount's host with the client's source IP. If they differ, it falls back to `F:` |
+| IP/Host | The remote box's **IP address** (the address NetPaste connections come from), or a hostname that resolves to it on Windows | The server matches the mount's host against the client's source IP, resolving hostnames through DNS. If nothing matches, it falls back to `F:` |
 | Port / User | Your SSH port and user on the remote box | |
 | Authentication method | **Password**, **Password (ask on connect)** or **Key file**: any works | NetPaste doesn't care how the mount authenticates. Saved passwords are stored in plain JSON ([issue #28](https://github.com/evsar3/sshfs-win-manager/issues/28)). Keys must have no passphrase, because SSHFS-Win can't prompt for one |
 | Path | `/` (the root of the remote filesystem) | Paths are translated as `/home/user/x` → `F:\home\user\x`, so the drive must show the remote root, not your home directory |
@@ -441,8 +441,9 @@ connection debug log if a mount fails.
 
 From the remote box, run `npd ~`. The server console should print
 `Found SSHFS mount for <ip> on drive <X:>`, and Explorer should open your home
-directory. `No SSHFS mount found for <ip>, defaulting to F:` means the
-connection's host doesn't match the client's IP. Detection is cached for
+directory. `No SSHFS mount found for <ip> (mounts seen: ...), defaulting to F:`
+means no mount's host matched the client's IP; the message lists the mounts the
+server did see, so compare their hosts with `<ip>`. A match is cached for
 5 minutes, so restart the server (`npr`) after you change the mount.
 
 ### Without the manager

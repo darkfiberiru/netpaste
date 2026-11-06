@@ -1487,7 +1487,8 @@ function Find-SshfsMount {
         This function searches for SSHFS mounts in two places:
         1. The output of the 'net use' command, which lists standard network drive mappings.
         2. The command line of any running 'sshfs.exe' processes, for direct WinFsp mounts.
-        It returns custom objects containing the drive letter, IP address/host, and the source of the information.
+        It returns custom objects containing the drive letter, the host as written in the mount
+        (IP address or hostname), the IP addresses that host resolves to, and the source of the information.
     .PARAMETER IPAddress
         An optional IP address or hostname to filter the results. Wildcards are supported.
     #>
@@ -1497,50 +1498,89 @@ function Find-SshfsMount {
 
     $mounts = @()
 
-    # Method 1: Check 'net use' for standard network mappings
+    # Method 1: Check 'net use' for standard network mappings. net.exe is called by full path with
+    # stderr captured, so a failure becomes one warning with the real message and exit code instead
+    # of net.exe's usage text spilling into the console.
     try {
-        $netUseOutput = net use
+        $netExe = Join-Path $env:windir 'System32\net.exe'
+        $netUseOutput = @(& $netExe use 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $firstLine = @($netUseOutput | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) | Select-Object -First 1
+            Write-Warning "'net use' failed with exit code $LASTEXITCODE ($firstLine). Skipping network mappings."
+            $netUseOutput = @()
+        }
         foreach ($line in $netUseOutput) {
             # Regex to find a drive letter and an SSHFS-Win UNC path: \\sshfs\ (home-relative),
             # \\sshfs.r\ (root-relative), and the key-auth variants \\sshfs.k\ and \\sshfs.kr\
-            if ($line -match '([A-Z]:)\s+\\\\sshfs(?:\.(?:kr|k|r))?\\(?<user>[^@\\]+)@(?<host>[\d\.\w\-]+)') {
-                $mounts += [PSCustomObject]@{
-                    DriveLetter = $Matches[1]
-                    IPAddress   = $Matches['host']
-                    Source      = "net use"
-                }
+            if ("$line" -match '([A-Z]:)\s+\\\\sshfs(?:\.(?:kr|k|r))?\\(?<user>[^@\\]+)@(?<host>[\d\.\w\-]+)') {
+                $mounts += New-SshfsMountEntry -DriveLetter $Matches[1] -RemoteHost $Matches['host'] -Source "net use"
             }
         }
     }
     catch {
-        Write-Warning "Could not query 'net use'. Skipping."
+        Write-Warning "Could not query 'net use': $($_.Exception.Message). Skipping network mappings."
     }
 
     # Method 2: Check running sshfs.exe processes for direct mounts
     try {
-        $sshfsProcesses = Get-CimInstance -ClassName Win32_Process -Filter "Name = 'sshfs.exe'" -ErrorAction SilentlyContinue
+        $sshfsProcesses = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'sshfs.exe'" -ErrorAction Stop)
 
         foreach ($process in $sshfsProcesses) {
-            # Regex to find user@ip:/... and a drive letter like F:
+            if (-not $process.CommandLine) {
+                # Happens when sshfs.exe runs elevated and this server does not
+                Write-Warning "sshfs.exe (PID $($process.ProcessId)) is running but its command line is not readable; cannot match it to a client."
+                continue
+            }
+            # Regex to find user@host:/... and a drive letter like F:
             if ($process.CommandLine -match '(?<user>[^@\s]+)@(?<host>[\d\.\w\-]+):\/.*?\s(?<drive>[A-Z]:)') {
-                $mounts += [PSCustomObject]@{
-                    DriveLetter = $Matches['drive']
-                    IPAddress   = $Matches['host']
-                    Source      = "Process"
-                }
+                $mounts += New-SshfsMountEntry -DriveLetter $Matches['drive'] -RemoteHost $Matches['host'] -Source "sshfs.exe"
+            }
+            else {
+                Write-Warning "sshfs.exe (PID $($process.ProcessId)) command line not understood: $($process.CommandLine)"
             }
         }
     }
     catch {
-        Write-Warning "Could not query Win32_Process. Skipping."
+        Write-Warning "Could not query Win32_Process: $($_.Exception.Message). Skipping sshfs.exe processes."
     }
 
     # Filter results if an IPAddress was provided
     if ($PSBoundParameters.ContainsKey('IPAddress')) {
-        $mounts | Where-Object { $_.IPAddress -like $IPAddress }
+        $mounts | Where-Object { $_.IPAddress -like $IPAddress -or $_.Addresses -contains $IPAddress }
     }
     else {
         $mounts
+    }
+}
+
+function New-SshfsMountEntry {
+    <#
+    .SYNOPSIS
+        Builds a mount record for Find-SshfsMount. The mount may name the remote box by IP or by
+        hostname, while clients are matched by their source IP, so hostnames are resolved here
+        (once per scan; the result is cached with the mount list).
+    #>
+    param([string]$DriveLetter, [string]$RemoteHost, [string]$Source)
+
+    $addresses = @()
+    $parsed = $null
+    if ([System.Net.IPAddress]::TryParse($RemoteHost, [ref]$parsed)) {
+        $addresses = @($parsed.ToString())
+    }
+    else {
+        try {
+            $addresses = @([System.Net.Dns]::GetHostAddresses($RemoteHost) | ForEach-Object { $_.ToString() })
+        }
+        catch {
+            Write-Warning "Could not resolve SSHFS mount host '$RemoteHost': $($_.Exception.Message)"
+        }
+    }
+
+    [PSCustomObject]@{
+        DriveLetter = $DriveLetter
+        IPAddress   = $RemoteHost
+        Addresses   = $addresses
+        Source      = $Source
     }
 }
 
@@ -1556,29 +1596,40 @@ function Get-SshfsDriveLetter {
         $RemoteIP = $Matches[1]
     }
 
+    # A mount matches if it names the client's IP directly or by a hostname that resolves to it
+    $matchesClient = { $_.IPAddress -eq $RemoteIP -or $_.Addresses -contains $RemoteIP }
+
     # Use cache if it's less than 5 minutes old
     if ($script:SshfsMountCache -and $script:SshfsCacheTime -and
         ((Get-Date) - $script:SshfsCacheTime).TotalMinutes -lt 5) {
-        $mount = $script:SshfsMountCache | Where-Object { $_.IPAddress -eq $RemoteIP } | Select-Object -First 1
+        $mount = $script:SshfsMountCache | Where-Object -FilterScript $matchesClient | Select-Object -First 1
         if ($mount) {
             return $mount.DriveLetter
         }
     }
 
     # Refresh cache
-    $script:SshfsMountCache = Find-SshfsMount
+    $script:SshfsMountCache = @(Find-SshfsMount)
     $script:SshfsCacheTime = Get-Date
 
     # Find mount for this IP
-    $mount = $script:SshfsMountCache | Where-Object { $_.IPAddress -eq $RemoteIP } | Select-Object -First 1
-    
+    $mount = $script:SshfsMountCache | Where-Object -FilterScript $matchesClient | Select-Object -First 1
+
     if ($mount) {
-        Write-Host "Found SSHFS mount for $RemoteIP on drive $($mount.DriveLetter)" -ForegroundColor Green
+        $via = if ($mount.IPAddress -ne $RemoteIP) { " (mounted as $($mount.IPAddress))" } else { "" }
+        Write-Host "Found SSHFS mount for $RemoteIP on drive $($mount.DriveLetter)$via" -ForegroundColor Green
         return $mount.DriveLetter
     }
     else {
-        # Default to F: if no mount found (backward compatibility)
-        Write-Host "No SSHFS mount found for $RemoteIP, defaulting to F:" -ForegroundColor Yellow
+        # Default to F: if no mount found (backward compatibility). Say what was seen so a
+        # mismatch (wrong host, unreadable process, failed 'net use') is visible from the console.
+        if ($script:SshfsMountCache) {
+            $seen = ($script:SshfsMountCache | ForEach-Object { "$($_.DriveLetter) -> $($_.IPAddress) via $($_.Source)" }) -join '; '
+            Write-Host "No SSHFS mount found for $RemoteIP (mounts seen: $seen), defaulting to F:" -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "No SSHFS mount found for $RemoteIP (no SSHFS mappings or sshfs.exe processes visible), defaulting to F:" -ForegroundColor Yellow
+        }
         return "F:"
     }
 }
