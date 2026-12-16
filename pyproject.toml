@@ -21,3 +21,7 @@ include = ["client*"]
 
 [tool.setuptools.package-data]
 client = ["*.py"]
+# uvx builds this package once and reuses the build; rebuild it when the
+# client changes too, not only this file, so the MCP server runs the code here
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "client/*.py" }]

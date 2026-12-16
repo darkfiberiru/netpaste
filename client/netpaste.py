@@ -398,38 +398,108 @@ def pair_with_server(ip=None, port=DEFAULT_PORT):
         print(f"Pairing failed: {e}", file=sys.stderr)
         return False
 
-def get_windows_ip():
-    """Extract Windows IP from mosh connection logs in journalctl"""
+def journal_connections(username):
+    """(time, address) of each "user X connected from host: IP" journal line:
+    mosh-server writes one per connection, and zellij-client-watch one per
+    Zellij web client that attaches over TCP."""
     try:
-        # Get current username
-        username = os.environ.get('USER', 'unknown')
-        
-        # Search journalctl for mosh-server connections for this user
         result = subprocess.run([
-            'journalctl', 
+            'journalctl',
             '--grep', f'user {username} connected from host',
-            '--output', 'cat',
+            '--output', 'short-unix',
             '--no-pager',
             '--quiet'
         ], capture_output=True, text=True, check=True)
-        
-        # Look for the most recent connection
-        lines = result.stdout.strip().split('\n')
-        for line in reversed(lines):
-            if f'user {username} connected from host' in line:
-                # Extract IP from pattern like "user username connected from host: 192.168.1.100"
-                match = re.search(rf'user {username} connected from host:\s*(\d+\.\d+\.\d+\.\d+)', line)
-                if match:
-                    ip = match.group(1)
-                    log(f"Found most recent mosh connection from: {ip}")
-                    return ip
-        
-        log(f"No mosh connections found for user {username} in journalctl")
-        return None
-        
-    except subprocess.CalledProcessError as e:
+    except (OSError, subprocess.CalledProcessError) as e:
         log(f"Error running journalctl command: {e}")
+        return []
+    found = []
+    for line in result.stdout.splitlines():
+        match = re.search(rf'user {re.escape(username)} connected from host:\s*(\d+\.\d+\.\d+\.\d+)', line)
+        if match:
+            try:
+                found.append((float(line.split()[0]), match.group(1)))
+            except (ValueError, IndexError):
+                continue
+    return found
+
+# A Zellij web server logs each QUIC connection (the Zellij app on Windows):
+#   ... 2026-12-15 11:37:06.817 [...] quic.rs:219: QUIC client connected from 10.200.33.172:52039
+QUIC_LINE = re.compile(
+    r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)? .*QUIC client connected from '
+    r'(\d+\.\d+\.\d+\.\d+):\d+')
+LOG_TAIL_BYTES = 4 * 1024 * 1024
+
+def zellij_web_logs():
+    """The log files the running Zellij web servers write to, through their
+    open file (the log is rotated and the old one deleted under a server that
+    keeps writing to it), else Zellij's log directory."""
+    paths = []
+    try:
+        pids = subprocess.run(['pgrep', '-u', str(os.getuid()), '-f', 'zellij web'],
+                              capture_output=True, text=True).stdout.split()
+    except OSError:
+        pids = []
+    for pid in pids:
+        try:
+            fds = os.listdir(f'/proc/{pid}/fd')
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(f'/proc/{pid}/fd/{fd}')
+            except OSError:
+                continue
+            if '/zellij-log/' in target and f'/proc/{pid}/fd/{fd}' not in paths:
+                paths.append(f'/proc/{pid}/fd/{fd}')
+    if not paths:
+        base = f'/tmp/zellij-{os.getuid()}/zellij-log'
+        paths = [os.path.join(base, name) for name in ('zellij.log', 'zellij.log.old.0')]
+    return paths
+
+def own_addresses():
+    try:
+        out = subprocess.run(['ip', '-o', 'addr', 'show'], capture_output=True, text=True).stdout
+    except OSError:
+        return set()
+    return set(re.findall(r'\binet\s+(\d+\.\d+\.\d+\.\d+)/', out))
+
+def quic_connections():
+    """(time, address) of each QUIC client a Zellij web server logged, but this
+    machine's own (a test attach from here is not the desktop)."""
+    own = own_addresses()
+    found = []
+    for path in zellij_web_logs():
+        try:
+            with open(path, 'rb') as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - LOG_TAIL_BYTES))
+                text = f.read().decode('utf-8', 'replace')
+        except OSError:
+            continue
+        for match in QUIC_LINE.finditer(text):
+            address = match.group(2)
+            if address.startswith('127.') or address in own:
+                continue
+            try:
+                when = time.mktime(time.strptime(match.group(1), '%Y-%m-%d %H:%M:%S'))
+            except ValueError:
+                continue
+            found.append((when, address))
+    return found
+
+def get_windows_ip():
+    """The desktop's address: the one that connected last, over mosh (journal),
+    a Zellij web client over TCP (journal, via zellij-client-watch) or the
+    Zellij app over QUIC (the Zellij web server's log)."""
+    username = os.environ.get('USER', 'unknown')
+    found = journal_connections(username) + quic_connections()
+    if not found:
+        log(f"No mosh or Zellij connections found for user {username}")
         return None
+    when, ip = max(found)
+    log(f"Most recent connection from {ip} at {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(when))}")
+    return ip
 
 def send_to_netpaste(data, ip=None, port=DEFAULT_PORT):
     """Send data to NetPaste.ps1 via TCP"""
@@ -784,13 +854,18 @@ def run_mcp_server():
     )
     
     # Get IP from environment or try to auto-detect
-    default_ip = os.environ.get('NETPASTE_IP') or get_windows_ip()
+    # NETPASTE_IP fixes the address; otherwise it is looked up for every call,
+    # as the shell commands do: the desktop's address can change while this
+    # server runs (it used to be looked up once, at start)
+    def current_ip():
+        return os.environ.get('NETPASTE_IP') or get_windows_ip()
+    default_ip = current_ip()
     default_port = int(os.environ.get('NETPASTE_PORT', DEFAULT_PORT))
     
     @mcp.tool()
     def send_to_clipboard(text: str) -> str:
         """Send text to Windows clipboard via NetPaste"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
         
@@ -801,7 +876,7 @@ def run_mcp_server():
     @mcp.tool()
     def send_file_to_clipboard(file_path: str) -> str:
         """Send file contents to Windows clipboard"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
         
@@ -819,7 +894,7 @@ def run_mcp_server():
     @mcp.tool()
     def open_explorer(path: str = ".") -> str:
         """Open Windows File Explorer at specified path"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
         
@@ -834,7 +909,7 @@ def run_mcp_server():
     @mcp.tool()
     def open_file_with_default(file_path: str) -> str:
         """Open file with default Windows application"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
         
@@ -851,7 +926,7 @@ def run_mcp_server():
     @mcp.tool()
     def open_url_in_browser(url: str) -> str:
         """Open URL in default Windows browser"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
         
@@ -863,7 +938,7 @@ def run_mcp_server():
     @mcp.tool()
     def open_in_vscode(path: str) -> str:
         """Open file or folder in VS Code on Windows"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
         
@@ -874,7 +949,7 @@ def run_mcp_server():
     @mcp.tool()
     def send_notification(message: str) -> str:
         """Send notification to Windows desktop"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
         
@@ -886,7 +961,7 @@ def run_mcp_server():
     @mcp.tool()
     def send_ls_output(directory: str = ".") -> str:
         """Send ls -la output to Windows clipboard"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
         
@@ -908,7 +983,7 @@ def run_mcp_server():
     @mcp.tool() 
     def send_git_output(command: str = "status") -> str:
         """Send git command output to Windows clipboard (status, diff, or log)"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
         
@@ -942,7 +1017,7 @@ def run_mcp_server():
     @mcp.tool()
     def send_current_path() -> str:
         """Send current working directory path to Windows clipboard"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
 
@@ -962,7 +1037,7 @@ def run_mcp_server():
     @mcp.tool()
     def send_tmux_buffer_to_clipboard() -> str:
         """Send tmux buffer contents to Windows clipboard (equivalent to npt command)"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
 
@@ -980,7 +1055,7 @@ def run_mcp_server():
     @mcp.tool()
     def restart_netpaste_server() -> str:
         """Restart the NetPaste PowerShell server"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
 
@@ -991,7 +1066,7 @@ def run_mcp_server():
     @mcp.tool()
     def get_text_input_from_server(prompt: str = "Enter text:") -> str:
         """Show a text input dialog on the server and return the entered text"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
 
@@ -1005,7 +1080,7 @@ def run_mcp_server():
     @mcp.tool()
     def get_file_from_server_to_current_dir(destination_dir: str = ".") -> str:
         """Show a file selector dialog on the server and transfer selected file to specified directory"""
-        target_ip = default_ip
+        target_ip = current_ip()
         if not target_ip:
             return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
 
