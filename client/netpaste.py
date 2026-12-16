@@ -400,8 +400,8 @@ def pair_with_server(ip=None, port=DEFAULT_PORT):
 
 def journal_connections(username):
     """(time, address) of each "user X connected from host: IP" journal line:
-    mosh-server writes one per connection, and zellij-client-watch one per
-    Zellij web client that attaches over TCP."""
+    mosh-server writes one per connection (older lines also come from the
+    retired zellij-client-watch)."""
     try:
         result = subprocess.run([
             'journalctl',
@@ -488,12 +488,53 @@ def quic_connections():
             found.append((when, address))
     return found
 
+def web_server_ports():
+    """The TCP port the Zellij web server listens on: web_server_port in the
+    Zellij config, else Zellij's default."""
+    try:
+        with open(os.path.expanduser('~/.config/zellij/config.kdl')) as config:
+            for line in config:
+                match = re.match(r'\s*web_server_port\s+(\d+)', line)
+                if match:
+                    return int(match.group(1))
+    except OSError:
+        pass
+    return 8082
+
+def browser_connections():
+    """(now, address) of each browser attached to the Zellij web server right
+    now: a browser holds its TCP connection open while it is attached, so an
+    open connection is the newest there can be. The Zellij web server logs no
+    line for these, as it does for QUIC."""
+    try:
+        out = subprocess.run(['ss', '-Htn', 'state', 'established',
+                              f'sport = :{web_server_ports()}'],
+                             capture_output=True, text=True).stdout
+    except OSError:
+        return []
+    own = own_addresses()
+    now = time.time()
+    found = []
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        address = fields[3].rsplit(':', 1)[0].strip('[]')
+        if address.startswith('::ffff:'):
+            address = address[len('::ffff:'):]
+        if not re.fullmatch(r'\d+\.\d+\.\d+\.\d+', address):
+            continue
+        if address.startswith('127.') or address in own:
+            continue
+        found.append((now, address))
+    return found
+
 def get_windows_ip():
-    """The desktop's address: the one that connected last, over mosh (journal),
-    a Zellij web client over TCP (journal, via zellij-client-watch) or the
-    Zellij app over QUIC (the Zellij web server's log)."""
+    """The desktop's address: a browser attached to the Zellij web server now,
+    else the one that connected last, over mosh (journal) or the Zellij app
+    over QUIC (the Zellij web server's log)."""
     username = os.environ.get('USER', 'unknown')
-    found = journal_connections(username) + quic_connections()
+    found = journal_connections(username) + quic_connections() + browser_connections()
     if not found:
         log(f"No mosh or Zellij connections found for user {username}")
         return None
