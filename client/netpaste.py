@@ -19,6 +19,10 @@ import hmac
 import secrets
 import json
 import asyncio
+import ipaddress
+import pwd
+import stat
+import tempfile
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Literal, Optional
@@ -37,6 +41,17 @@ DEFAULT_PORT = 9999
 # the user is told that nothing answered
 CONNECT_TIMEOUT = 3
 MAX_CANDIDATES = 5
+# Whole handshake (DH exchange plus auth) per address: a host that accepts the connection
+# but is not a NetPaste server answering us must not hold things up
+HANDSHAKE_TIMEOUT = 5
+# Sending the message once authenticated
+SEND_TIMEOUT = 10
+# Waiting for a person at the desktop to type text or pick a file (get_text / get_file)
+USER_INPUT_TIMEOUT = 600
+# Largest line accepted from the server: handshake messages, and the encrypted response
+# to get_text / get_file (a file arrives base64-encoded inside it)
+LINE_LIMIT = 64 * 1024
+RESPONSE_LIMIT = 256 * 1024 * 1024
 # Pairing storage: this client's id plus one secret per paired server, keyed by server_id.
 # Format: {"client_id": "...", "servers": {"<server_id>": {"secret": hex, "paired": iso, "ip": "..."}}}
 PAIRINGS_FILE_PATH = Path.home() / '.config' / 'netpaste' / 'pairings.json'
@@ -55,12 +70,21 @@ DH_G = 2
 VERBOSE = False
 
 def log(message, force=False):
-    """Print message only if verbose mode or force is True"""
+    """Print message to stderr only if verbose mode or force is True (stdout carries
+    --get-text / --get-file output and the MCP stdio stream)"""
     if VERBOSE or force:
-        print(message)
+        print(message, file=sys.stderr)
 
 class NetPasteError(Exception):
     """Handshake, pairing or authentication failure with a user-facing message"""
+
+# C0 and C1 control characters, DEL included
+CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f-\x9f]')
+
+def printable(text, keep=''):
+    """text without control characters (escape sequences start with one), except those
+    in keep: for text from a peer that is shown in a terminal"""
+    return CONTROL_CHARS.sub(lambda m: m.group() if m.group() in keep else '', str(text))
 
 def new_client_id():
     """Readable, unique id for this client: sanitized hostname plus random suffix"""
@@ -72,21 +96,33 @@ def save_pairings(pairings):
     config_dir = PAIRINGS_FILE_PATH.parent
     config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(config_dir, 0o700)
-    tmp_path = PAIRINGS_FILE_PATH.with_suffix('.tmp')
-    if tmp_path.exists():
-        tmp_path.unlink()
-    # Create with 0600 up front so the secret is never readable by others, then swap in atomically
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'w') as f:
-        json.dump(pairings, f, indent=2)
-    os.replace(tmp_path, PAIRINGS_FILE_PATH)
+    # A temp file of its own (mkstemp: 0600, unique name), so the secret is never readable
+    # by others and two clients saving at once do not trip over each other; then swap it in
+    fd, tmp_path = tempfile.mkstemp(dir=config_dir, prefix='.pairings-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(pairings, f, indent=2)
+        os.replace(tmp_path, PAIRINGS_FILE_PATH)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 def load_pairings():
-    """Load pairings, creating a client id on first use"""
+    """Load pairings, creating a client id on first use. Raises NetPasteError when the
+    file cannot be read or is not a pairings file."""
     try:
         pairings = json.loads(PAIRINGS_FILE_PATH.read_text())
     except FileNotFoundError:
         pairings = {}
+    except (OSError, ValueError) as e:
+        raise NetPasteError(f"Cannot read {PAIRINGS_FILE_PATH} ({e}). Fix or remove it "
+                            "(netpaste.py --clear-secret), then pair again: nppair -i <address>")
+    if not isinstance(pairings, dict):
+        raise NetPasteError(f"{PAIRINGS_FILE_PATH} is not a NetPaste pairings file. Fix or remove it "
+                            "(netpaste.py --clear-secret), then pair again: nppair -i <address>")
     if not isinstance(pairings.get('servers'), dict):
         pairings['servers'] = {}
     if not ID_PATTERN.match(str(pairings.get('client_id', ''))):
@@ -130,17 +166,37 @@ def pairing_secret(dh_key, transcript):
 def session_key(secret, transcript):
     return hmac.new(secret, b"netpaste-session" + transcript, hashlib.sha256).digest()
 
-def recv_line(sock, limit=65536):
-    """Read one newline-terminated message from the socket"""
-    data = b''
-    while b'\n' not in data:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        data += chunk
-        if len(data) > limit:
-            raise NetPasteError("Message from server too large")
-    return data.split(b'\n', 1)[0].decode('utf-8').strip()
+def recv_line(sock, limit=LINE_LIMIT, timeout=None):
+    """Read one newline-terminated message from the socket, within timeout seconds in all
+    (default: the socket's timeout), and no more than limit bytes. Reads stop at the
+    first newline: anything after it stays in the socket for the next call. A peer that
+    closes first gives what it sent; one that is too slow raises socket.timeout."""
+    original_timeout = sock.gettimeout()
+    budget = timeout if timeout is not None else (original_timeout or SEND_TIMEOUT)
+    deadline = time.monotonic() + budget
+    data = bytearray()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("timed out")
+            sock.settimeout(remaining)
+            # Peek first, then take only up to the newline
+            chunk = sock.recv(65536, socket.MSG_PEEK)
+            if not chunk:
+                break
+            newline = chunk.find(b'\n')
+            data += sock.recv(newline + 1 if newline >= 0 else len(chunk))
+            if len(data) > limit + 1:
+                raise NetPasteError("Message from server too large")
+            if newline >= 0:
+                break
+    finally:
+        sock.settimeout(original_timeout)
+    try:
+        return data.split(b'\n', 1)[0].decode('utf-8').strip()
+    except UnicodeDecodeError:
+        raise NetPasteError("Message from server is not valid UTF-8")
 
 def derive_key(password):
     """Derive a 32-byte AES key from password using SHA-256"""
@@ -236,7 +292,11 @@ def compute_dh_shared_secret(their_public_key, my_private_key):
     
     return hash_bytes
 
-def perform_dh_exchange(sock, client_id, pair=False):
+def time_left(deadline):
+    """Seconds until a time.monotonic() deadline (None: no deadline, use the socket's)"""
+    return None if deadline is None else max(0.001, deadline - time.monotonic())
+
+def perform_dh_exchange(sock, client_id, pair=False, deadline=None):
     """Perform Diffie-Hellman key exchange with server; returns handshake state.
 
     When pairing, the client first sends only a hash of its public key and reveals the key
@@ -265,9 +325,17 @@ def perform_dh_exchange(sock, client_id, pair=False):
     log("Sent DH handshake to server")
     
     # Receive server's public key
-    server_msg = json.loads(recv_line(sock))
+    # Nothing from the server is authenticated yet: anything shown from it is stripped of
+    # control characters, so it cannot send escape sequences to the terminal
+    line = recv_line(sock, timeout=time_left(deadline))
+    try:
+        server_msg = json.loads(line)
+    except ValueError:
+        raise NetPasteError("No NetPaste handshake response" if not line else "Invalid DH handshake response")
+    if not isinstance(server_msg, dict):
+        raise NetPasteError("Invalid DH handshake response")
     if server_msg.get("type") == "error":
-        raise NetPasteError(f"Server refused handshake: {server_msg.get('message')}")
+        raise NetPasteError(f"Server refused handshake: {printable(server_msg.get('message'))}")
     if server_msg.get("type") != "dh_response":
         raise NetPasteError("Invalid DH handshake response")
     if server_msg.get("v") != PROTOCOL_VERSION:
@@ -277,10 +345,12 @@ def perform_dh_exchange(sock, client_id, pair=False):
     if not ID_PATTERN.match(server_id):
         raise NetPasteError("Invalid server_id in DH handshake response")
     
-    server_public_str = server_msg["public_key_str"]
-    server_public = int(server_public_str)
-    if server_public_str != str(server_public):
+    server_public_str = server_msg.get("public_key_str")
+    if not isinstance(server_public_str, str) or not re.fullmatch(r'[1-9][0-9]{0,700}', server_public_str):
         raise NetPasteError("Malformed server public key")
+    server_public = int(server_public_str)
+    if not 1 < server_public < DH_P - 1:
+        raise NetPasteError("Invalid server public key")
     
     if pair:
         reveal = {"type": "pair_request", "public_key_str": my_public_str}
@@ -296,47 +366,68 @@ def perform_dh_exchange(sock, client_id, pair=False):
         "transcript": handshake_transcript(client_id, server_id, my_public_str, server_public_str, dh_key),
     }
 
-def open_session(sock):
+def open_session(sock, pairings=None, deadline=None):
     """DH key exchange plus proof of the paired secret; returns the session key.
 
     The secret itself never crosses the wire: both ends mix it into the session key, so a
-    man-in-the-middle without it cannot derive the key that either side uses.
+    man-in-the-middle without it cannot derive the key that either side uses. Until this
+    returns, the server is not authenticated and nothing but the handshake is sent.
     """
-    pairings = load_pairings()
-    handshake = perform_dh_exchange(sock, pairings['client_id'])
+    if pairings is None:
+        pairings = load_pairings()
+    handshake = perform_dh_exchange(sock, pairings['client_id'], deadline=deadline)
     server_id = handshake['server_id']
-    
+
     entry = pairings['servers'].get(server_id)
     if not entry:
-        raise NetPasteError(f"Not paired with server {server_id}. Pair once from a terminal: nppair (netpaste.py --pair)")
+        raise NetPasteError(f"Not paired with server {server_id}. Pair once from a terminal: nppair -i <address>")
     if not handshake['server_paired']:
         raise NetPasteError(f"Server {server_id} has no pairing for this client (cleared on the server?). "
-                            "Pair again from a terminal: nppair (netpaste.py --pair)")
-    
-    key = session_key(bytes.fromhex(entry['secret']), handshake['transcript'])
+                            "Pair again from a terminal: nppair -i <address>")
+    try:
+        secret = bytes.fromhex(entry['secret'])
+    except (TypeError, ValueError, KeyError):
+        raise NetPasteError(f"The stored pairing for server {server_id} in {PAIRINGS_FILE_PATH} is damaged. "
+                            "Pair again from a terminal: nppair -i <address>")
+
+    key = session_key(secret, handshake['transcript'])
     sock.sendall(encrypt_data(json.dumps({"type": "auth"}), key).encode('utf-8') + b'\n')
-    
-    response = recv_line(sock)
+
+    response = recv_line(sock, timeout=time_left(deadline))
     if response.startswith("NETPASTE_ENCRYPTED:"):
         try:
             auth_response = json.loads(decrypt_data(response, key))
         except Exception:
             auth_response = {}
-        if auth_response.get("type") == "auth_response" and auth_response.get("status") == "accepted":
+        if (isinstance(auth_response, dict) and auth_response.get("type") == "auth_response"
+                and auth_response.get("status") == "accepted"):
             log("Authentication successful")
             return key
         raise NetPasteError("Could not verify the server's response (secret mismatch or man-in-the-middle)")
-    
+
     try:
         message = json.loads(response).get('message', 'no reason given')
     except Exception:
         message = 'no response'
-    raise NetPasteError(f"Authentication rejected: {message}")
+    raise NetPasteError(f"Authentication rejected: {printable(message)}")
 
 def pair_with_server(ip=None, port=DEFAULT_PORT):
-    """Pair with a server after both ends confirm a short code derived from the DH exchange"""
+    """Pair with a server after both ends confirm a short code derived from the DH exchange.
+
+    Needs the server's address given explicitly: the addresses found automatically come
+    from logs and connections that others may influence, and pairing with the wrong host
+    would hand it a pairing this client trusts."""
+    if not ip:
+        print("Pairing needs the desktop's address: nppair -i <address> (netpaste.py --pair -i <address>), "
+              "or set NETPASTE_IP. It is not detected automatically for pairing.", file=sys.stderr)
+        return False
     if not ENCRYPTION_AVAILABLE:
         print("Error: cryptography library not available. Install with: pip install cryptography", file=sys.stderr)
+        return False
+    try:
+        pairings = load_pairings()
+    except NetPasteError as e:
+        print(f"Pairing failed: {e}", file=sys.stderr)
         return False
     try:
         # Separate handles: /dev/tty is not seekable, so text mode 'r+' fails
@@ -345,12 +436,11 @@ def pair_with_server(ip=None, port=DEFAULT_PORT):
     except OSError as e:
         print(f"Pairing needs an interactive terminal to confirm the pairing code ({e})", file=sys.stderr)
         return False
-    
-    pairings = load_pairings()
+
     try:
         sock, ip = connect_to_server(ip, port)
         with tty_in, tty, sock:
-            sock.settimeout(10)
+            sock.settimeout(SEND_TIMEOUT)
             
             handshake = perform_dh_exchange(sock, pairings['client_id'], pair=True)
             code = pairing_code(handshake['transcript'])
@@ -377,13 +467,18 @@ def pair_with_server(ip=None, port=DEFAULT_PORT):
                     pair_response = json.loads(decrypt_data(response, key))
                 except Exception:
                     pair_response = {}
-                if pair_response.get("type") == "pair_response" and pair_response.get("status") == "approved":
-                    pairings['servers'][handshake['server_id']] = {
+                if (isinstance(pair_response, dict) and pair_response.get("type") == "pair_response"
+                        and pair_response.get("status") == "approved"):
+                    # Reload: another client may have saved pairings while this one waited.
+                    # The server stored the pairing under the client_id sent above, so keep it
+                    current = load_pairings()
+                    current['client_id'] = pairings['client_id']
+                    current['servers'][handshake['server_id']] = {
                         "secret": secret.hex(),
                         "paired": time.strftime('%Y-%m-%dT%H:%M:%S%z'),
                         "ip": ip,
                     }
-                    save_pairings(pairings)
+                    save_pairings(current)
                     print(f"Paired with server {handshake['server_id']}", file=sys.stderr)
                     return True
                 print("Could not verify the server's approval; pairing not saved", file=sys.stderr)
@@ -400,14 +495,47 @@ def pair_with_server(ip=None, port=DEFAULT_PORT):
         print(f"Pairing failed: {e}", file=sys.stderr)
         return False
 
+def current_username():
+    """This process's login name, from the password database ($USER is often unset
+    under systemd, cron and some MCP launchers)"""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return os.environ.get('USER', 'unknown')
+
+def usable_address(text, own):
+    """text as a canonical IPv4 address if it may be the desktop, else None. Rejects
+    malformed and non-canonical spellings (leading zeros, octal), this machine's own
+    addresses, and loopback, unspecified (0.0.0.0), link-local, multicast and reserved
+    ones: those would reach this machine, or no single host."""
+    try:
+        address = ipaddress.IPv4Address(str(text).strip())
+    except ValueError:
+        return None
+    if (address.is_loopback or address.is_unspecified or address.is_link_local
+            or address.is_multicast or address.is_reserved):
+        return None
+    address = str(address)
+    return None if address in own else address
+
+# A mosh-server journal line in `journalctl --output short-unix` (the retired
+# zellij-client-watch logged the same text as zellij-web):
+#   1796779351.035842 host /home/user/.local/bin/mosh-server[1184261]: user nwolff connected from host: 10.200.33.106
+def journal_line_pattern(username):
+    return re.compile(rf'^(\d+(?:\.\d+)?) \S+ (?:\S*/)?(?:mosh-server|zellij-web)(?:\[\d+\])?: '
+                      rf'user {re.escape(username)} connected from host:\s*(\S+)\s*$')
+
 def journal_connections(username):
     """(time, address) of each "user X connected from host: IP" journal line:
     mosh-server writes one per connection (older lines also come from the
-    retired zellij-client-watch)."""
+    retired zellij-client-watch). Only this user's own processes' lines count
+    (_UID), so another user cannot add one even where the journal is readable
+    to all."""
     try:
         result = subprocess.run([
             'journalctl',
-            '--grep', f'user {username} connected from host',
+            f'_UID={os.getuid()}',
+            '--grep', f'user {re.escape(username)} connected from host',
             '--output', 'short-unix',
             '--no-pager',
             '--quiet'
@@ -415,21 +543,23 @@ def journal_connections(username):
     except (OSError, subprocess.CalledProcessError) as e:
         log(f"Error running journalctl command: {e}")
         return []
+    pattern = journal_line_pattern(username)
     found = []
     for line in result.stdout.splitlines():
-        match = re.search(rf'user {re.escape(username)} connected from host:\s*(\d+\.\d+\.\d+\.\d+)', line)
+        match = pattern.match(line)
         if match:
             try:
-                found.append((float(line.split()[0]), match.group(1)))
-            except (ValueError, IndexError):
+                found.append((float(match.group(1)), match.group(2)))
+            except ValueError:
                 continue
     return found
 
-# A Zellij web server logs each QUIC connection (the Zellij app on Windows):
-#   ... 2026-12-15 11:37:06.817 [...] quic.rs:219: QUIC client connected from 10.200.33.172:52039
+# A Zellij web server logs each QUIC connection (the Zellij app on Windows), in
+# Zellij's log format "LEVEL |module| date [thread] file:line: message":
+#   INFO   |zellij_server::web_server| 2026-12-15 11:37:06.817 [quic      ] quic.rs:219: QUIC client connected from 10.200.33.172:52039
 QUIC_LINE = re.compile(
-    r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)? .*QUIC client connected from '
-    r'(\d+\.\d+\.\d+\.\d+):\d+')
+    r'^\S+\s+\|[^|\n]*\|\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)? \[[^\]\n]*\] \S+:\d+: '
+    r'QUIC client connected from (\d+\.\d+\.\d+\.\d+):\d+\s*$', re.MULTILINE)
 LOG_TAIL_BYTES = 4 * 1024 * 1024
 
 def zellij_web_logs():
@@ -459,6 +589,38 @@ def zellij_web_logs():
         paths = [os.path.join(base, name) for name in ('zellij.log', 'zellij.log.old.0')]
     return paths
 
+def owned_privately(st):
+    """True for a file or directory of this user that nobody else can write"""
+    return st.st_uid == os.getuid() and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+def read_log_tail(path):
+    """The last LOG_TAIL_BYTES of a Zellij log as text, or None if it cannot be read
+    or is not this user's own: /tmp is shared, so another user could otherwise plant
+    a log (with any addresses and dates) before Zellij creates its directory"""
+    if not path.startswith('/proc/'):
+        # Every directory from /tmp/zellij-<uid> down must be ours too, or its owner
+        # could swap the file
+        directory = os.path.dirname(path)
+        try:
+            while directory not in ('/tmp', '/'):
+                if not owned_privately(os.lstat(directory)):
+                    log(f"Skipping {path}: {directory} is not private to this user")
+                    return None
+                directory = os.path.dirname(directory)
+        except OSError:
+            return None
+    try:
+        fd = os.open(path, os.O_RDONLY | (0 if path.startswith('/proc/') else os.O_NOFOLLOW))
+    except OSError:
+        return None
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or not owned_privately(st):
+            log(f"Skipping {path}: not a regular file private to this user")
+            return None
+        f.seek(max(0, st.st_size - LOG_TAIL_BYTES))
+        return f.read().decode('utf-8', 'replace')
+
 def own_addresses():
     try:
         out = subprocess.run(['ip', '-o', 'addr', 'show'], capture_output=True, text=True).stdout
@@ -472,16 +634,12 @@ def quic_connections():
     own = own_addresses()
     found = []
     for path in zellij_web_logs():
-        try:
-            with open(path, 'rb') as f:
-                f.seek(0, os.SEEK_END)
-                f.seek(max(0, f.tell() - LOG_TAIL_BYTES))
-                text = f.read().decode('utf-8', 'replace')
-        except OSError:
+        text = read_log_tail(path)
+        if text is None:
             continue
         for match in QUIC_LINE.finditer(text):
-            address = match.group(2)
-            if address.startswith('127.') or address in own:
+            address = usable_address(match.group(2), own)
+            if not address:
                 continue
             try:
                 when = time.mktime(time.strptime(match.group(1), '%Y-%m-%d %H:%M:%S'))
@@ -507,7 +665,9 @@ def browser_connections():
     """(now, address) of each browser attached to the Zellij web server right
     now: a browser holds its TCP connection open while it is attached, so an
     open connection is the newest there can be. The Zellij web server logs no
-    line for these, as it does for QUIC."""
+    line for these, as it does for QUIC. Any host that holds a connection to
+    that port open counts (it may not be the desktop): connect_to_server moves
+    on to the next candidate when a host does not pass the handshake."""
     try:
         out = subprocess.run(['ss', '-Htn', 'state', 'established',
                               f'sport = :{web_server_ports()}'],
@@ -524,11 +684,9 @@ def browser_connections():
         address = fields[3].rsplit(':', 1)[0].strip('[]')
         if address.startswith('::ffff:'):
             address = address[len('::ffff:'):]
-        if not re.fullmatch(r'\d+\.\d+\.\d+\.\d+', address):
-            continue
-        if address.startswith('127.') or address in own:
-            continue
-        found.append((now, address))
+        address = usable_address(address, own)
+        if address:
+            found.append((now, address))
     return found
 
 # A `who` line: user, a line/tty column that may be missing, login time, (host)
@@ -554,8 +712,8 @@ def login_connections(username):
         match = WHO_LINE.match(line)
         if not match or match.group(1) != username:
             continue
-        address = match.group(3)
-        if address.startswith('127.') or address in own:
+        address = usable_address(match.group(3), own)
+        if not address:
             continue
         try:
             when = time.mktime(time.strptime(match.group(2), '%Y-%m-%d %H:%M'))
@@ -578,13 +736,21 @@ def last_server_connection():
 
 def remember_server(ip):
     """Record the address that just answered, for last_server_connection()"""
+    tmp_path = None
     try:
-        LAST_SERVER_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = LAST_SERVER_FILE_PATH.with_suffix('.tmp')
-        tmp_path.write_text(json.dumps({'ip': ip, 'when': time.time()}))
+        LAST_SERVER_FILE_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # A temp file of its own, so two clients finishing at once do not collide
+        fd, tmp_path = tempfile.mkstemp(dir=LAST_SERVER_FILE_PATH.parent, prefix='.last_server-', suffix='.tmp')
+        with os.fdopen(fd, 'w') as f:
+            json.dump({'ip': ip, 'when': time.time()}, f)
         os.replace(tmp_path, LAST_SERVER_FILE_PATH)
     except OSError as e:
         log(f"Could not record the server address: {e}")
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 _connections_cache = (0.0, [])
 
@@ -599,51 +765,59 @@ def all_connections():
     now = time.time()
     if now - cached_at < 2:
         return found
-    username = os.environ.get('USER', 'unknown')
+    username = current_username()
     found = (journal_connections(username) + quic_connections() + browser_connections()
              + login_connections(username) + last_server_connection())
     _connections_cache = (now, found)
     return found
 
 def candidate_addresses():
-    """The desktop's possible addresses, newest connection first, each once"""
+    """The desktop's possible addresses, newest connection first, each once. Times
+    are clamped to now, so an entry dated in the future cannot stay first forever."""
     own = own_addresses()
+    now = time.time()
     newest = {}
     for when, address in all_connections():
-        if address.startswith('127.') or address in own:
+        address = usable_address(address, own)
+        if not address:
             continue
+        when = min(when, now)
         if when > newest.get(address, float('-inf')):
             newest[address] = when
     return [address for address, when in sorted(newest.items(), key=lambda item: -item[1])]
 
 def get_windows_ip():
-    """The desktop's address: the newest of all_connections(). The desktop can
-    move networks without a new connection showing up here, so callers that
-    connect should use connect_to_server(), which tries candidate_addresses()
-    in turn."""
-    found = all_connections()
-    if not found:
-        log(f"No mosh, Zellij or SSH connections found for user {os.environ.get('USER', 'unknown')}")
+    """The desktop's most likely address: the first of candidate_addresses(). The
+    desktop can move networks without a new connection showing up here, so callers
+    that connect should use connect_to_server(), which tries the candidates in turn."""
+    candidates = candidate_addresses()
+    if not candidates:
+        log(f"No mosh, Zellij or SSH connections found for user {current_username()}")
         return None
-    when, ip = max(found)
-    log(f"Most recent connection from {ip} at {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(when))}")
-    return ip
+    log(f"Most recent connection from {candidates[0]}")
+    return candidates[0]
 
-def connect_to_server(ip, port, report=None):
-    """A connected socket and the address it reached. With ip None the
-    candidate addresses are tried newest first, moving on when one cannot be
-    reached (no route, refused, timeout): the desktop may have moved networks
-    since it last connected here. Only the connect step falls over; after it,
-    a failure belongs to that server, so a failed handshake never retargets.
-    Raises NetPasteError when no address is known or none answers."""
+def connect_to_server(ip, port, report=None, authenticate=False):
+    """A connected socket and the address it reached; with authenticate, also the
+    session key, after the DH handshake and authentication have passed.
+
+    With ip None the candidate addresses are tried newest first: the desktop may have
+    moved networks since it last connected here, and a candidate may be some other
+    host. One is skipped when it cannot be reached (no route, refused, timeout) and,
+    with authenticate, when it answers but the handshake or authentication fails or
+    takes longer than HANDSHAKE_TIMEOUT. Nothing but the handshake has been sent to a
+    host by then, so moving on never repeats an action. With an explicit ip there is
+    no fallover. Raises NetPasteError when no address is known or none answers."""
     report = report or (lambda message: print(message, file=sys.stderr))
-    if ip is not None:
+    explicit = ip is not None
+    if explicit:
         candidates = [ip]
     else:
         candidates = candidate_addresses()[:MAX_CANDIDATES]
         if not candidates:
             raise NetPasteError("Could not determine the desktop's address: no mosh, Zellij or SSH "
                                 "login found. Set NETPASTE_IP or use -i/--ip")
+    pairings = load_pairings() if authenticate else None
     failures = []
     for index, address in enumerate(candidates):
         report(f"Connecting to {address}:{port}...")
@@ -651,50 +825,50 @@ def connect_to_server(ip, port, report=None):
         sock.settimeout(CONNECT_TIMEOUT)
         try:
             sock.connect((address, port))
-            return sock, address
         except OSError as e:
             sock.close()
             reason = 'timed out' if isinstance(e, socket.timeout) else (e.strerror or str(e))
             failures.append(f"{address}:{port} ({reason})")
             if index + 1 < len(candidates):
                 print(f"{address}:{port} unreachable: {reason}; trying {candidates[index + 1]}", file=sys.stderr)
+            continue
+        if not authenticate:
+            return sock, address
+        try:
+            sock.settimeout(HANDSHAKE_TIMEOUT)
+            key = open_session(sock, pairings, deadline=time.monotonic() + HANDSHAKE_TIMEOUT)
+            return sock, address, key
+        except (NetPasteError, OSError, ValueError) as e:
+            sock.close()
+            reason = 'handshake timed out' if isinstance(e, socket.timeout) else str(e)
+            if explicit:
+                raise NetPasteError(f"Secure session with {address}:{port} failed: {reason}")
+            failures.append(f"{address}:{port} ({reason})")
+            if index + 1 < len(candidates):
+                print(f"{address}:{port} did not complete the NetPaste handshake: {reason}; "
+                      f"trying {candidates[index + 1]}", file=sys.stderr)
     raise NetPasteError("No NetPaste server answered at " + ", ".join(failures) + ". Is NetPaste.ps1 running?")
 
 def send_to_netpaste(data, ip=None, port=DEFAULT_PORT):
-    """Send data to NetPaste.ps1 via TCP"""
+    """Send one message to NetPaste.ps1, once a server has authenticated; no response"""
+    if not ENCRYPTION_AVAILABLE:
+        print("Warning: cryptography library not available", file=sys.stderr)
+        print("Install with: pip install cryptography", file=sys.stderr)
+        return False
+    log(f"Original data to encrypt: '{data[:100]}{'...' if len(data) > 100 else ''}'")
     try:
-        sock, ip = connect_to_server(ip, port)
+        sock, ip, key = connect_to_server(ip, port, authenticate=True)
     except NetPasteError as e:
         print(e, file=sys.stderr)
         return False
 
     try:
         with sock:
-            sock.settimeout(10)  # 10 second timeout
-
-            # Always use Diffie-Hellman key exchange if available
-            if ENCRYPTION_AVAILABLE:
-                print("Using Diffie-Hellman key exchange...", file=sys.stderr)
-                print(f"Original data to encrypt: '{data[:100]}{'...' if len(data) > 100 else ''}'", file=sys.stderr)
-                try:
-                    key = open_session(sock)
-
-                    # Now send the actual data
-                    encrypted_data = encrypt_data(data, key)
-                    print(f"Encrypted payload: '{encrypted_data[:100]}{'...' if len(encrypted_data) > 100 else ''}'", file=sys.stderr)
-                    data = encrypted_data
-                    print("Data encrypted with session key", file=sys.stderr)
-                except Exception as e:
-                    print(f"Secure session failed: {e}", file=sys.stderr)
-                    return False
-            else:
-                print("Warning: cryptography library not available", file=sys.stderr)
-                print("Install with: pip install cryptography", file=sys.stderr)
-                return False
-
-            # Send the data
-            print(f"Sending payload: '{data[:100]}{'...' if len(data) > 100 else ''}'", file=sys.stderr)
-            sock.sendall(data.encode('utf-8'))
+            sock.settimeout(SEND_TIMEOUT)
+            encrypted_data = encrypt_data(data, key)
+            log(f"Sending payload: '{encrypted_data[:100]}{'...' if len(encrypted_data) > 100 else ''}'")
+            # One newline-terminated line per message
+            sock.sendall(encrypted_data.encode('utf-8') + b'\n')
 
             # Give the server a moment to process
             time.sleep(0.5)
@@ -706,88 +880,56 @@ def send_to_netpaste(data, ip=None, port=DEFAULT_PORT):
     except socket.timeout:
         print(f"Connection to {ip}:{port} timed out", file=sys.stderr)
         return False
-    except ConnectionRefusedError:
-        print(f"Connection refused by {ip}:{port}. Is NetPaste.ps1 running?", file=sys.stderr)
-        return False
-    except Exception as e:
-        print(f"Error sending data: {e}", file=sys.stderr)
+    except OSError as e:
+        print(f"Error sending data to {ip}:{port}: {e}", file=sys.stderr)
         return False
 
-def send_to_netpaste_with_response(data, ip=None, port=DEFAULT_PORT, timeout=60):
-    """Send data to NetPaste.ps1 and wait for a response"""
+def send_to_netpaste_with_response(data, ip=None, port=DEFAULT_PORT, timeout=USER_INPUT_TIMEOUT):
+    """Send one message to NetPaste.ps1, once a server has authenticated, and wait up to
+    timeout seconds for its one-line response (get_text / get_file: a person answers it)"""
+    if not ENCRYPTION_AVAILABLE:
+        print("Error: cryptography library not available", file=sys.stderr)
+        print("Install with: pip install cryptography", file=sys.stderr)
+        return None
     try:
-        sock, ip = connect_to_server(ip, port, report=log)
+        sock, ip, key = connect_to_server(ip, port, report=log, authenticate=True)
     except NetPasteError as e:
         print(e, file=sys.stderr)
         return None
 
     try:
-        sock.settimeout(timeout)  # Longer timeout for user interaction
-
-        # Always use Diffie-Hellman key exchange if available
-        if not ENCRYPTION_AVAILABLE:
-            print("Error: cryptography library not available", file=sys.stderr)
-            print("Install with: pip install cryptography", file=sys.stderr)
-            sock.close()
-            return None
-
-        log("Using Diffie-Hellman key exchange...")
-        try:
-            key = open_session(sock)
-
-            # Now send the actual data
+        with sock:
+            sock.settimeout(SEND_TIMEOUT)
             encrypted_data = encrypt_data(data, key)
-            log(f"Encrypted payload: '{encrypted_data[:100]}{'...' if len(encrypted_data) > 100 else ''}'")
-            log("Data encrypted with session key")
-        except Exception as e:
-            print(f"Secure session failed: {e}", file=sys.stderr)
-            sock.close()
-            return None
+            log(f"Sending payload: '{encrypted_data[:100]}{'...' if len(encrypted_data) > 100 else ''}'")
+            sock.sendall(encrypted_data.encode('utf-8') + b'\n')
 
-        # Send the data
-        log(f"Sending payload: '{encrypted_data[:100]}{'...' if len(encrypted_data) > 100 else ''}'")
-        sock.sendall(encrypted_data.encode('utf-8') + b'\n')
+            # Only now, with the server authenticated, wait as long as a person may take
+            log("Waiting for response from server...")
+            response_str = recv_line(sock, limit=RESPONSE_LIMIT, timeout=timeout)
 
-        # Wait for response from server
-        log("Waiting for response from server...")
-        response_data = b''
-        while True:
-            try:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    break
-                response_data += chunk
-                # Check if we have a complete response (ends with newline)
-                if b'\n' in response_data:
-                    break
-            except socket.timeout:
-                break
-
-        sock.close()
-
-        if not response_data:
+        if not response_str:
             print("No response received from server", file=sys.stderr)
             return None
-
-        # Decrypt the response
-        response_str = response_data.decode('utf-8').strip()
-        if response_str.startswith("NETPASTE_ENCRYPTED:"):
-            decrypted_response = decrypt_data(response_str, key)
-            response_json = json.loads(decrypted_response)
-            log(f"Received response: {response_json.get('type', 'unknown')}")
-            remember_server(ip)
-            return response_json
-        else:
+        if not response_str.startswith("NETPASTE_ENCRYPTED:"):
             print("Invalid response format from server", file=sys.stderr)
             return None
+        try:
+            response_json = json.loads(decrypt_data(response_str, key))
+        except Exception:
+            print("Could not decrypt the server's response", file=sys.stderr)
+            return None
+        if not isinstance(response_json, dict):
+            print("Invalid response format from server", file=sys.stderr)
+            return None
+        log(f"Received response: {response_json.get('type', 'unknown')}")
+        remember_server(ip)
+        return response_json
 
     except socket.timeout:
-        print(f"Connection to {ip}:{port} timed out", file=sys.stderr)
+        print(f"No response from {ip}:{port} within {timeout} seconds", file=sys.stderr)
         return None
-    except ConnectionRefusedError:
-        print(f"Connection refused by {ip}:{port}. Is NetPaste.ps1 running?", file=sys.stderr)
-        return None
-    except Exception as e:
+    except (OSError, NetPasteError) as e:
         print(f"Error communicating with server: {e}", file=sys.stderr)
         return None
 
@@ -925,8 +1067,9 @@ def slack_to_html(text):
             # A code block: from this ``` to the next, which may be on the same line
             flush_all()
             body = line.lstrip()[3:]
+            rest = ''
             if '```' in body:
-                code = body[:body.index('```')]
+                code, rest = body.split('```', 1)
             else:
                 code_lines = [body] if body else []
                 i += 1
@@ -934,11 +1077,20 @@ def slack_to_html(text):
                     code_lines.append(lines[i])
                     i += 1
                 if i < len(lines):
-                    tail = lines[i][:lines[i].index('```')]
+                    tail, rest = lines[i].split('```', 1)
                     if tail:
                         code_lines.append(tail)
                 code = '\n'.join(code_lines)
             blocks.append(f'<pre><code>{escape_html(code)}</code></pre>')
+            if rest.strip():
+                # Text after the closing ``` on its line is a line of its own
+                lines[i] = rest.lstrip()
+                continue
+        elif line.startswith('>>>'):
+            # Slack's >>> quotes the rest of the message
+            flush_all()
+            quote.extend([line[3:].lstrip(' ')] + lines[i + 1:])
+            break
         elif line.startswith('>'):
             flush_para(); flush_list()
             quote.append(line[1:].lstrip(' '))
@@ -1128,14 +1280,30 @@ class _RtfWriter(HTMLParser):
             self.out.append(rtf_escape(data))
             self.at_start = False
 
+def rtf_open_groups(body):
+    """Braces opened minus braces closed in RTF, skipping escaped ones: a brace after a
+    backslash is escaped only when that backslash is not itself escaped (text ending in
+    a backslash, as in C:\\dir\\, writes \\\\ just before a group closes)"""
+    depth, i = 0, 0
+    while i < len(body):
+        ch = body[i]
+        if ch == '\\':
+            i += 2          # a control symbol or escaped character: skip the next one
+            continue
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+        i += 1
+    return depth
+
 def html_to_rtf(fragment):
     writer = _RtfWriter()
     writer.feed(fragment)
     writer.close()
     body = ''.join(writer.out)
     # Unbalanced HTML must not unbalance the RTF: close what is still open
-    depth = len(re.findall(r'(?<!\\)\{', body)) - len(re.findall(r'(?<!\\)\}', body))
-    body += '}' * max(depth, 0)
+    body += '}' * max(rtf_open_groups(body), 0)
     return ('{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1'
             '{\\fonttbl{\\f0\\fswiss Calibri;}{\\f1\\fmodern Consolas;}}'
             '\\f0\\fs22\n' + body + '\\par\n}')
@@ -1172,26 +1340,26 @@ def open_explorer(path, ip=None, port=DEFAULT_PORT):
     """Send file explorer request"""
     # Resolve to absolute path
     explorer_message = path_message("explorer", path)
-    print(f"Sending explorer message: {explorer_message}", file=sys.stderr)
+    log(f"Sending explorer message: {explorer_message}")
     return send_to_netpaste(explorer_message, ip, port)
 
 def open_file(path, ip=None, port=DEFAULT_PORT):
     """Send file open request"""
     # Resolve to absolute path
     file_message = path_message("open_file", path)
-    print(f"Sending file open message: {file_message}", file=sys.stderr)
+    log(f"Sending file open message: {file_message}")
     return send_to_netpaste(file_message, ip, port)
 
 def open_url(url, ip=None, port=DEFAULT_PORT):
     """Send URL open request"""
     url_message = json.dumps({"type": "open_url", "url": url})
-    print(f"Sending URL open message: {url_message}", file=sys.stderr)
+    log(f"Sending URL open message: {url_message}")
     return send_to_netpaste(url_message, ip, port)
 
 def send_notification(message, ip=None, port=DEFAULT_PORT):
     """Send notification request"""
     notify_message = json.dumps({"type": "notification", "message": message})
-    print(f"Sending notification: {message}", file=sys.stderr)
+    log(f"Sending notification: {message}")
     return send_to_netpaste(notify_message, ip, port)
 
 def get_tmux_buffer():
@@ -1228,7 +1396,7 @@ def open_vscode(path, ip=None, port=DEFAULT_PORT):
     """Send VS Code open request"""
     # Resolve to absolute path
     vscode_message = path_message("vscode", path)
-    print(f"Sending VS Code open request: {vscode_message}", file=sys.stderr)
+    log(f"Sending VS Code open request: {vscode_message}")
     return send_to_netpaste(vscode_message, ip, port)
 
 def restart_netpaste(ip=None, port=DEFAULT_PORT):
@@ -1244,48 +1412,75 @@ def get_text_from_server(prompt="Enter text:", ip=None, port=DEFAULT_PORT):
         "prompt": prompt
     })
     log(f"Requesting text input from server: {prompt}")
-    response = send_to_netpaste_with_response(get_text_message, ip, port)
+    response = send_to_netpaste_with_response(get_text_message, ip, port, timeout=USER_INPUT_TIMEOUT)
 
     if response and response.get("type") == "text_response":
         if response.get("status") == "success":
-            return response.get("text", "")
+            text = response.get("text", "")
+            return text if isinstance(text, str) else str(text)
         elif response.get("status") == "cancelled":
             log("User cancelled text input")
             return None
         else:
-            print(f"Error: {response.get('message', 'Unknown error')}", file=sys.stderr)
+            print(f"Error: {printable(response.get('message', 'Unknown error'))}", file=sys.stderr)
             return None
     else:
         print("Invalid or no response from server", file=sys.stderr)
         return None
 
+def save_received_file(directory, filename, content):
+    """Write content to a new file in directory and return its path. Only the last
+    component of filename is used, and an existing file (or symlink) is never written
+    through or replaced: a taken name becomes "name (1).ext", "name (2).ext" and so on.
+    Raises ValueError for a name that is empty, '.', '..' or has control characters."""
+    name = os.path.basename(str(filename).replace('\\', '/'))
+    if name in ('', '.', '..') or CONTROL_CHARS.search(name):
+        raise ValueError(f"unusable file name from server: {printable(filename)!r}")
+    stem, ext = os.path.splitext(name)
+    for attempt in range(1000):
+        candidate = name if attempt == 0 else f"{stem} ({attempt}){ext}"
+        path = os.path.join(directory, candidate)
+        try:
+            # O_EXCL: never an existing file; O_NOFOLLOW: never through a symlink
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(content)
+        except BaseException:
+            os.unlink(path)
+            raise
+        if candidate != name:
+            print(f"{name} already exists in {directory}; saved as {candidate}", file=sys.stderr)
+        return path
+    raise ValueError(f"too many files named like {name} in {directory}")
+
 def get_file_from_server(destination_dir=".", ip=None, port=DEFAULT_PORT):
     """Request file from server via file selector and save to destination directory"""
+    if not os.path.isdir(destination_dir):
+        print(f"Error: '{destination_dir}' is not a directory", file=sys.stderr)
+        return None
     get_file_message = json.dumps({
         "type": "get_file",
         "destination": os.path.abspath(destination_dir)
     })
     log(f"Requesting file from server to save in: {destination_dir}")
-    response = send_to_netpaste_with_response(get_file_message, ip, port, timeout=120)
+    response = send_to_netpaste_with_response(get_file_message, ip, port, timeout=USER_INPUT_TIMEOUT)
 
     if response and response.get("type") == "file_response":
         if response.get("status") == "success":
             filename = response.get("filename")
             content_b64 = response.get("content")
 
-            if not filename or not content_b64:
+            # An empty file arrives as content ""
+            if not isinstance(filename, str) or not filename or not isinstance(content_b64, str):
                 print("Error: Invalid file response from server", file=sys.stderr)
                 return None
 
             try:
-                # Decode base64 content
-                file_content = base64.b64decode(content_b64)
-
-                # Save to destination
-                dest_path = os.path.join(destination_dir, filename)
-                with open(dest_path, 'wb') as f:
-                    f.write(file_content)
-
+                file_content = base64.b64decode(content_b64, validate=True)
+                dest_path = save_received_file(destination_dir, filename, file_content)
                 log(f"File saved successfully: {dest_path}")
                 return dest_path
             except Exception as e:
@@ -1295,7 +1490,7 @@ def get_file_from_server(destination_dir=".", ip=None, port=DEFAULT_PORT):
             log("User cancelled file selection")
             return None
         else:
-            print(f"Error: {response.get('message', 'Unknown error')}", file=sys.stderr)
+            print(f"Error: {printable(response.get('message', 'Unknown error'))}", file=sys.stderr)
             return None
     else:
         print("Invalid or no response from server", file=sys.stderr)
@@ -1437,7 +1632,11 @@ def run_mcp_server():
     
     @mcp.tool()
     def open_url_in_browser(url: str) -> str:
-        """Open URL in default Windows browser"""
+        """Open a web link (http:// or https:// only) in the default Windows browser.
+
+        Only http and https URLs are expected here. Anything else (file paths, UNC
+        paths, other schemes) is started by Windows' shell, which can run programs;
+        the desktop then shows a warning the user must accept."""
         target_ip = current_ip()
         if not target_ip and not candidate_addresses():
             return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
@@ -1746,7 +1945,9 @@ Examples:
         prompt = args.get_text
         text = get_text_from_server(prompt, args.ip, args.port)
         if text is not None:
-            print(text, end='')  # Output to stdout without extra newline
+            # Output to stdout without extra newline. On a terminal, without control
+            # characters but newline and tab, so the text cannot carry escape sequences
+            print(printable(text, keep='\n\t') if sys.stdout.isatty() else text, end='')
             sys.exit(0)
         else:
             sys.exit(1)

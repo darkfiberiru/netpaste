@@ -5,7 +5,7 @@ np() { if [ -t 0 ]; then echo "Error: np requires piped input"; echo "Usage: ech
 npf() { if [ $# -eq 0 ]; then echo "Usage: npf <filename> [plain|markdown|slack|html]"; echo "Send file contents to NetPaste clipboard; a format other than plain also sends HTML and RTF copies"; return 1; fi; local file="$1"; local format="${2:-plain}"; if [ ! -f "$file" ]; then echo "Error: File '$file' not found"; return 1; fi; python3 ~/bin/netpaste.py -s --format="$format" < "$file"; }
 
 # npd - Send current directory to NetPaste file explorer
-npd() { local dir="${1:-.}"; python3 ~/bin/netpaste.py -e "$dir"; }
+npd() { local dir="${1:-.}"; python3 ~/bin/netpaste.py --explorer="$dir"; }
 
 # npt - Send tmux buffer to NetPaste
 npt() {
@@ -28,11 +28,12 @@ nptget() {
 # npr - Restart NetPaste server
 npr() { python3 ~/bin/netpaste.py -r; }
 
-# nppair - Pair this client with the NetPaste server (confirm the code on both ends)
+# nppair - Pair this client with the NetPaste server at an address (confirm the code on both ends)
+# Usage: nppair -i <desktop address>   (or set NETPASTE_IP)
 nppair() { python3 ~/bin/netpaste.py --pair "$@"; }
 
 # npls - Send ls output to NetPaste
-npls() { local dir="${1:-.}"; ls -la "$dir" | python3 ~/bin/netpaste.py -s; }
+npls() { local dir="${1:-.}"; ls -la -- "$dir" | python3 ~/bin/netpaste.py -s; }
 
 # npgit - Send git status/diff to NetPaste
 npgit() { local cmd="${1:-status}"; case "$cmd" in status|st) git status | python3 ~/bin/netpaste.py -s ;; diff|d) git diff | python3 ~/bin/netpaste.py -s ;; log|l) git log --oneline -10 | python3 ~/bin/netpaste.py -s ;; *) echo "Usage: npgit [status|diff|log]"; return 1 ;; esac; }
@@ -41,27 +42,27 @@ npgit() { local cmd="${1:-status}"; case "$cmd" in status|st) git status | pytho
 nppath() { pwd | python3 ~/bin/netpaste.py -s; }
 
 # npo - Open file or directory with default Windows application
-npo() { if [ $# -eq 0 ]; then echo "Usage: npo <file or directory>"; echo "Open file or directory with default Windows application"; return 1; fi; local file="$1"; if [ ! -e "$file" ]; then echo "Error: '$file' not found"; return 1; fi; python3 ~/bin/netpaste.py -o "$file"; }
+npo() { if [ $# -eq 0 ]; then echo "Usage: npo <file or directory>"; echo "Open file or directory with default Windows application"; return 1; fi; local file="$1"; if [ ! -e "$file" ]; then echo "Error: '$file' not found"; return 1; fi; python3 ~/bin/netpaste.py --open="$file"; }
 
 # npcode - Open file or folder in VS Code
-npcode() { if [ $# -eq 0 ]; then echo "Usage: npcode <file or folder>"; echo "Open file or folder in VS Code on Windows"; return 1; fi; python3 ~/bin/netpaste.py --vscode "$1"; }
+npcode() { if [ $# -eq 0 ]; then echo "Usage: npcode <file or folder>"; echo "Open file or folder in VS Code on Windows"; return 1; fi; python3 ~/bin/netpaste.py --vscode="$1"; }
 
 # npurl - Open URL in default Windows browser
-npurl() { if [ $# -eq 0 ]; then echo "Usage: npurl <url>"; echo "Open URL in default Windows browser"; return 1; fi; python3 ~/bin/netpaste.py -u "$1"; }
+npurl() { if [ $# -eq 0 ]; then echo "Usage: npurl <url>"; echo "Open URL in default Windows browser"; return 1; fi; python3 ~/bin/netpaste.py --url="$1"; }
 
 # npnotify - Send notification to Windows
-npnotify() { if [ $# -eq 0 ]; then echo "Usage: npnotify <message>"; echo "Send notification message to Windows"; return 1; fi; python3 ~/bin/netpaste.py -n "$*"; }
+npnotify() { if [ $# -eq 0 ]; then echo "Usage: npnotify <message>"; echo "Send notification message to Windows"; return 1; fi; python3 ~/bin/netpaste.py --notify="$*"; }
 
 # npget - Get text input from server
 npget() {
   local prompt="${*:-Enter text:}"
-  python3 ~/bin/netpaste.py --get-text "$prompt"
+  python3 ~/bin/netpaste.py --get-text="$prompt"
 }
 
 # npgetfile - Get file from server
 npgetfile() {
   local dest_dir="${1:-.}"
-  python3 ~/bin/netpaste.py --get-file "$dest_dir"
+  python3 ~/bin/netpaste.py --get-file="$dest_dir"
 }
 
 # nph - Display help for all NetPaste functions
@@ -95,6 +96,6 @@ Server-to-Client Commands:
 
 Server Management:
   npr                 - Restart the NetPaste server
-  nppair              - Pair with the server (compare the code shown on both ends)
+  nppair -i <address> - Pair with the server (compare the code shown on both ends)
 EOF
 }

@@ -31,7 +31,7 @@ $script:LegacySecretFilePath = Join-Path $env:APPDATA "NetPaste\secret.key"
 function Protect-OwnerOnly {
     param([string]$Path)
 
-    $acl = Get-Acl $Path
+    $acl = Get-Acl -LiteralPath $Path
     $acl.SetAccessRuleProtection($true, $false)
     $permission = New-Object System.Security.AccessControl.FileSystemAccessRule(
         [System.Security.Principal.WindowsIdentity]::GetCurrent().Name,
@@ -39,7 +39,7 @@ function Protect-OwnerOnly {
         "Allow"
     )
     $acl.SetAccessRule($permission)
-    Set-Acl $Path $acl
+    Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
 function ConvertTo-HexString {
@@ -69,20 +69,34 @@ function Write-Pairings {
     param([hashtable]$Pairings)
 
     $dir = Split-Path $script:PairingsFilePath -Parent
-    if (-not (Test-Path $dir)) {
+    if (-not (Test-Path -LiteralPath $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
-    # Restrict the file before any secret is written to it
-    if (-not (Test-Path $script:PairingsFilePath)) {
-        New-Item -ItemType File -Path $script:PairingsFilePath -Force | Out-Null
-        Protect-OwnerOnly -Path $script:PairingsFilePath
-    }
-
     $json = ConvertTo-Json -InputObject @{
         server_id = $Pairings.server_id
         clients = @($Pairings.clients)
     } -Depth 4
-    Set-Content -Path $script:PairingsFilePath -Value $json -Encoding UTF8
+
+    # Write a temp file next to the real one, restrict it before any secret goes in, then
+    # swap it in, so a crash never leaves a truncated file and the secrets are never
+    # written to a file without the owner-only ACL. A failure to set the ACL stops the write.
+    $tempPath = "$($script:PairingsFilePath).$([System.Guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [System.IO.File]::WriteAllBytes($tempPath, [byte[]]@())
+        Protect-OwnerOnly -Path $tempPath
+        [System.IO.File]::WriteAllText($tempPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $script:PairingsFilePath) {
+            [System.IO.File]::Replace($tempPath, $script:PairingsFilePath, $null)
+        }
+        else {
+            [System.IO.File]::Move($tempPath, $script:PairingsFilePath)
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
+    }
+    # Replace keeps the old file's ACL; set it again in case that one was never restricted
+    Protect-OwnerOnly -Path $script:PairingsFilePath
 }
 
 function Read-Pairings {
@@ -90,10 +104,10 @@ function Read-Pairings {
     $clients = New-Object System.Collections.ArrayList
 
     # A read or parse error throws: regenerating here would silently drop every pairing
-    if (Test-Path $script:PairingsFilePath) {
-        $raw = Get-Content $script:PairingsFilePath -Raw
+    if (Test-Path -LiteralPath $script:PairingsFilePath) {
+        $raw = Get-Content -LiteralPath $script:PairingsFilePath -Raw
         if ($raw -and $raw.Trim()) {
-            $data = $raw | ConvertFrom-Json
+            $data = ConvertFrom-JsonObject -Json $raw
             $serverId = $data.server_id
             foreach ($c in @($data.clients)) {
                 if ($c -and $c.client_id -and $c.secret) {
@@ -119,10 +133,19 @@ function Read-Pairings {
 function Get-PairedSecret {
     param([hashtable]$Pairings, [string]$ClientId)
 
+    $entry = Get-PairedClient -Pairings $Pairings -ClientId $ClientId
+    if ($entry) {
+        return ,(ConvertFrom-HexString -Hex $entry.secret)
+    }
+    return $null
+}
+
+function Get-PairedClient {
+    # Client ids match case-sensitively, as they do in the key-derivation transcript
+    param([hashtable]$Pairings, [string]$ClientId)
+
     foreach ($c in $Pairings.clients) {
-        if ($c.client_id -eq $ClientId) {
-            return ,(ConvertFrom-HexString -Hex $c.secret)
-        }
+        if ($c.client_id -ceq $ClientId) { return $c }
     }
     return $null
 }
@@ -132,7 +155,7 @@ function Set-PairedClient {
 
     $remaining = New-Object System.Collections.ArrayList
     foreach ($c in $Pairings.clients) {
-        if ($c.client_id -ne $ClientId) { [void]$remaining.Add($c) }
+        if ($c.client_id -cne $ClientId) { [void]$remaining.Add($c) }
     }
     [void]$remaining.Add(@{
         client_id = $ClientId
@@ -150,8 +173,8 @@ function Clear-AllPairings {
     $count = $pairings.clients.Count
     $pairings.clients = New-Object System.Collections.ArrayList
     Write-Pairings -Pairings $pairings
-    if (Test-Path $script:LegacySecretFilePath) {
-        Remove-Item $script:LegacySecretFilePath -Force
+    if (Test-Path -LiteralPath $script:LegacySecretFilePath) {
+        Remove-Item -LiteralPath $script:LegacySecretFilePath -Force
     }
     Write-Host "Cleared $count client pairing(s)" -ForegroundColor Yellow
     return $true
@@ -159,7 +182,61 @@ function Clear-AllPairings {
 
 function Test-ClientId {
     param([string]$ClientId)
-    return ($ClientId -cmatch '^[A-Za-z0-9._-]{1,64}$')
+    # \z, not $: $ also matches before a trailing newline
+    return ($ClientId -cmatch '^[A-Za-z0-9._-]{1,64}\z')
+}
+
+# --- JSON parsing ---
+# PowerShell 7's ConvertFrom-Json turns ISO-8601 strings into DateTime (and so would
+# change pasted text). On 6+ messages are parsed with System.Text.Json, keeping every
+# string as it was sent. Windows PowerShell 5.1's ConvertFrom-Json only converts the
+# "\/Date(...)\/" form, which no client sends, so it is used as is there.
+
+function ConvertFrom-JsonElement {
+    param($Element)
+    switch ($Element.ValueKind.ToString()) {
+        'Object' {
+            $table = [ordered]@{}
+            foreach ($property in $Element.EnumerateObject()) {
+                $table[$property.Name] = ConvertFrom-JsonElement -Element $property.Value
+            }
+            return [pscustomobject]$table
+        }
+        'Array' {
+            $items = New-Object System.Collections.Generic.List[object]
+            foreach ($item in $Element.EnumerateArray()) { $items.Add((ConvertFrom-JsonElement -Element $item)) }
+            return ,($items.ToArray())
+        }
+        'String' { return $Element.GetString() }
+        'Number' {
+            $long = [long]0
+            if ($Element.TryGetInt64([ref]$long)) { return $long }
+            return $Element.GetDouble()
+        }
+        'True' { return $true }
+        'False' { return $false }
+        default { return $null }
+    }
+}
+
+function ConvertFrom-JsonObject {
+    # Parses one JSON object; throws for invalid JSON or any other root value (array,
+    # string, number), so a message is always a single object
+    param([string]$Json)
+
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $document = [System.Text.Json.JsonDocument]::Parse($Json)
+        try {
+            if ($document.RootElement.ValueKind.ToString() -ne 'Object') { throw "JSON message is not an object" }
+            return (ConvertFrom-JsonElement -Element $document.RootElement)
+        }
+        finally {
+            $document.Dispose()
+        }
+    }
+    $parsed = ConvertFrom-Json -InputObject $Json
+    if ($parsed -isnot [System.Management.Automation.PSCustomObject]) { throw "JSON message is not an object" }
+    return $parsed
 }
 
 try {
@@ -275,28 +352,86 @@ function Send-EncryptedJsonLine {
     $Stream.Flush()
 }
 
-function Read-StreamLine {
-    param([System.Net.Sockets.NetworkStream]$Stream)
+# --- Message framing ---
+# Every message is one line: it ends at a newline, or where the client closes the
+# connection (one-way sends close without a newline). Reads are capped in size and
+# bounded by a deadline, so a peer cannot make the server buffer without limit. In
+# encrypted mode connections are also polled (see Add-PolledConnection), so a slow or
+# silent peer holds only its own connection. Bytes after a newline stay in the reader
+# for the next message.
+$script:MaxPreAuthBytes = 1MB          # handshake, pairing and auth lines
+$script:MaxMessageBytes = 32MB         # one message after authentication
+$script:PreAuthSeconds = 15            # whole handshake + authentication phase
+$script:MessageSeconds = 120           # reading one message after authentication
+$script:MaxFileBytes = 100MB           # get_file
 
-    $buffer = New-Object byte[] 4096
-    $data = ""
-    $consecutiveTimeouts = 0
-    do {
-        try {
-            $bytesRead = $Stream.Read($buffer, 0, $buffer.Length)
-            if ($bytesRead -gt 0) {
-                $consecutiveTimeouts = 0
-                $data += [System.Text.Encoding]::UTF8.GetString($buffer, 0, $bytesRead)
-                if ($data.Contains("`n")) { break }
+function New-ConnectionReader {
+    param([System.Net.Sockets.NetworkStream]$Stream)
+    return @{ Stream = $Stream; Pending = (New-Object System.IO.MemoryStream) }
+}
+
+function Read-FramedMessage {
+    # Returns @{ Text; End } where End is 'newline', 'close' or 'idle'. Throws when the
+    # message is larger than MaxBytes or the deadline passes. -UntilClose ignores
+    # newlines (legacy -NoEncrypt plain text). -IdleMs > 0 ends the message, instead of
+    # failing, when that long passes without data after something was received.
+    param(
+        [hashtable]$Reader,
+        [long]$MaxBytes,
+        [datetime]$Deadline,
+        [switch]$UntilClose,
+        [int]$IdleMs = 0
+    )
+
+    $message = New-Object System.IO.MemoryStream
+    $buffer = New-Object byte[] 65536
+    $end = $null
+
+    # Start with what is left over from the previous read
+    $pending = $Reader.Pending.ToArray()
+    $Reader.Pending = New-Object System.IO.MemoryStream
+    $chunks = @()
+    if ($pending.Length -gt 0) { $chunks = @(,$pending) }
+
+    while (-not $end) {
+        if ($chunks.Count -gt 0) {
+            $chunk = $chunks[0]
+            $chunks = @()
+            $count = $chunk.Length
+        }
+        else {
+            $remainingMs = ($Deadline - (Get-Date)).TotalMilliseconds
+            if ($remainingMs -le 0) { throw "Timed out reading from the client" }
+            $timeoutMs = [int][Math]::Ceiling($remainingMs)
+            if ($IdleMs -gt 0 -and $message.Length -gt 0) { $timeoutMs = [Math]::Min($timeoutMs, $IdleMs) }
+            $Reader.Stream.ReadTimeout = [Math]::Max(1, $timeoutMs)
+            try {
+                $count = $Reader.Stream.Read($buffer, 0, $buffer.Length)
             }
+            catch [System.IO.IOException] {
+                if ($IdleMs -gt 0 -and $message.Length -gt 0 -and (Get-Date) -lt $Deadline) { $end = 'idle'; break }
+                throw "Timed out or lost the connection reading from the client: $($_.Exception.Message)"
+            }
+            if ($count -eq 0) { $end = 'close'; break }
+            $chunk = $buffer
         }
-        catch [System.IO.IOException] {
-            $consecutiveTimeouts++
-            if ($consecutiveTimeouts -ge 2) { break }
-            $bytesRead = 1
+
+        $newline = if ($UntilClose) { -1 } else { [Array]::IndexOf($chunk, [byte]10, 0, $count) }
+        $take = if ($newline -ge 0) { $newline } else { $count }
+        if ($message.Length + $take -gt $MaxBytes) {
+            throw "Message from the client is larger than $([Math]::Round($MaxBytes / 1MB)) MB"
         }
-    } while ($bytesRead -gt 0)
-    return $data.Trim()
+        $message.Write($chunk, 0, $take)
+        if ($newline -ge 0) {
+            $Reader.Pending.Write($chunk, $newline + 1, $count - $newline - 1)
+            $end = 'newline'
+        }
+    }
+
+    $text = [System.Text.Encoding]::UTF8.GetString($message.GetBuffer(), 0, [int]$message.Length)
+    $message.Dispose()
+    if ($end -eq 'newline') { $text = $text.TrimEnd("`r") }
+    return @{ Text = $text; End = $end }
 }
 
 # --- Handshake key derivation (protocol v2) ---
@@ -369,7 +504,7 @@ function Handle-DHHandshake {
     
     try {
         # Parse client handshake
-        $clientMsg = $HandshakeData | ConvertFrom-Json
+        $clientMsg = ConvertFrom-JsonObject -Json $HandshakeData
         
         if ($clientMsg.type -ne "dh_handshake") {
             throw "Invalid handshake message type"
@@ -435,10 +570,16 @@ function Handle-DHHandshake {
 }
 
 function Show-PairingDialog {
-    param([string]$ClientId, [string]$RemoteEndpoint, [string]$Code)
+    param([string]$ClientId, [string]$RemoteEndpoint, [string]$Code, $Existing)
 
     $spacedCode = $Code.Substring(0, 3) + " " + $Code.Substring(3)
+    $replaces = ""
+    if ($Existing) {
+        $replaces = "A pairing for client '$ClientId' already exists (paired $($Existing.paired) from $($Existing.ip)). " +
+            "Approving REPLACES it: the client holding the old pairing stops working until it pairs again.`n`n"
+    }
     $message = "Pairing request from client '$ClientId' at $RemoteEndpoint.`n`n" +
+        $replaces +
         "Approve only if the terminal on that client shows this same code:`n`n" +
         "        $spacedCode`n`n" +
         "If the codes differ, someone may be intercepting the connection. Approve pairing?"
@@ -467,7 +608,8 @@ function Handle-PairRequest {
     $code = Get-PairingCode -Transcript $Session.Transcript
     Write-Host "Pairing request from client '$($Session.ClientId)' at $RemoteEndpoint - code $code" -ForegroundColor Yellow
 
-    if (-not (Show-PairingDialog -ClientId $Session.ClientId -RemoteEndpoint $RemoteEndpoint -Code $code)) {
+    $existing = Get-PairedClient -Pairings $Session.Pairings -ClientId $Session.ClientId
+    if (-not (Show-PairingDialog -ClientId $Session.ClientId -RemoteEndpoint $RemoteEndpoint -Code $code -Existing $existing)) {
         Write-Host "Pairing rejected" -ForegroundColor Red
         Send-JsonLine -Stream $Stream -Object @{ type = "pair_response"; status = "rejected" }
         return
@@ -487,20 +629,22 @@ function Handle-Authentication {
     param(
         [System.Net.Sockets.NetworkStream]$Stream,
         [hashtable]$Session,
-        [string]$RemoteEndpoint
+        [string]$RemoteEndpoint,
+        [string]$Line
     )
-    # Returns the session key for an authenticated connection, otherwise $null
-    # (pairing requests also return $null: a pairing connection carries no command).
+    # Takes the client's line after the handshake. Returns the session key for an
+    # authenticated connection, otherwise $null (pairing requests also return $null:
+    # a pairing connection carries no command).
     
     try {
-        $line = Read-StreamLine -Stream $Stream
+        $line = $Line.Trim()
         if (-not $line) {
             throw "No authentication message received"
         }
 
         if ($Session.IsPairing) {
-            $msg = $line | ConvertFrom-Json
-            if ($msg.type -ne "pair_request") {
+            $msg = ConvertFrom-JsonObject -Json $line
+            if ($msg.type -cne "pair_request") {
                 throw "Expected pair_request, got '$($msg.type)'"
             }
             $revealed = [string]$msg.public_key_str
@@ -529,9 +673,9 @@ function Handle-Authentication {
         $decrypted = Decrypt-DHData -EncryptedData $line -KeyBytes $sessionKey
         $authMsg = $null
         if ($decrypted) {
-            try { $authMsg = $decrypted | ConvertFrom-Json } catch { $authMsg = $null }
+            try { $authMsg = ConvertFrom-JsonObject -Json $decrypted } catch { $authMsg = $null }
         }
-        if (-not $authMsg -or $authMsg.type -ne "auth") {
+        if (-not $authMsg -or $authMsg.type -cne "auth") {
             Send-JsonLine -Stream $Stream -Object @{ type = "auth_response"; status = "rejected"; message = "Session key mismatch. Re-pair on the client: nppair (netpaste.py --pair)" }
             throw "Session key mismatch for client '$($Session.ClientId)'"
         }
@@ -577,8 +721,11 @@ function Encrypt-DHData {
         $dataBytes = [System.Text.Encoding]::UTF8.GetBytes($Data)
         $encryptedBytes = $encryptor.TransformFinalBlock($dataBytes, 0, $dataBytes.Length)
         
-        # Combine IV and ciphertext
-        $combined = $iv + $encryptedBytes
+        # Combine IV and ciphertext (Array copies: "+" on byte arrays builds a boxed object[],
+        # far too slow and large for a file response of 100+ MB)
+        $combined = New-Object byte[] (16 + $encryptedBytes.Length)
+        [System.Buffer]::BlockCopy($iv, 0, $combined, 0, 16)
+        [System.Buffer]::BlockCopy($encryptedBytes, 0, $combined, 16, $encryptedBytes.Length)
         $base64 = [System.Convert]::ToBase64String($combined)
         
         # Clean up
@@ -619,9 +766,12 @@ function Decrypt-DHData {
         $payload = $EncryptedData.Substring(19)  # Remove "NETPASTE_ENCRYPTED:" prefix
         $encryptedBytes = [System.Convert]::FromBase64String($payload)
         
-        # Extract IV and ciphertext
-        $iv = $encryptedBytes[0..15]
-        $ciphertext = $encryptedBytes[16..($encryptedBytes.Length - 1)]
+        # Extract IV and ciphertext (by offset, not range slicing, which boxes every byte)
+        if ($encryptedBytes.Length -lt 32 -or ($encryptedBytes.Length % 16) -ne 0) {
+            throw "Encrypted data has an invalid length"
+        }
+        $iv = New-Object byte[] 16
+        [System.Buffer]::BlockCopy($encryptedBytes, 0, $iv, 0, 16)
         
         # Create AES decryptor using raw key bytes
         $aes = [System.Security.Cryptography.Aes]::Create()
@@ -633,7 +783,7 @@ function Decrypt-DHData {
         $decryptor = $aes.CreateDecryptor()
         
         # Decrypt
-        $decryptedBytes = $decryptor.TransformFinalBlock($ciphertext, 0, $ciphertext.Length)
+        $decryptedBytes = $decryptor.TransformFinalBlock($encryptedBytes, 16, $encryptedBytes.Length - 16)
         $plaintext = [System.Text.Encoding]::UTF8.GetString($decryptedBytes)
         
         # Clean up
@@ -643,13 +793,63 @@ function Decrypt-DHData {
         return $plaintext
     }
     catch {
+        # The caller decides whether to surface this: before authentication anyone can cause it
         Write-Host "DH Decrypt error: $($_.Exception.Message)" -ForegroundColor Red
-        # Show console on decrypt errors
-        if (-not $script:consoleVisible) {
-            Show-ConsoleWindow
-        }
         return $null
     }
+}
+
+# Tray state. Event handlers below are plain script blocks that call these functions:
+# a handler made with GetNewClosure() writes $script: variables into its own module
+# scope, so flags it set never reached the main loop (the old Restart item did nothing).
+$script:balloonAction = $null      # what a balloon click does: @{ Kind = 'console' | 'notification'; ... }
+$script:lastConnectionBalloon = [datetime]::MinValue
+
+function Request-TrayRestart {
+    Write-Host "Restart requested from the tray menu" -ForegroundColor Yellow
+    $script:shouldRestart = $true
+    $script:shouldStop = $true
+}
+
+function Request-TrayExit {
+    # The main loop ends and its finally block removes the icon and exits
+    Write-Host "Exit requested from the tray menu" -ForegroundColor Yellow
+    $script:shouldStop = $true
+}
+
+function Switch-ConsoleWindow {
+    if ($script:consoleVisible) { Hide-ConsoleWindow } else { Show-ConsoleWindow }
+}
+
+function Invoke-TrayClearPairings {
+    if (Clear-AllPairings) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "All client pairings have been cleared. Each client must pair again with: netpaste --pair",
+            "NetPaste",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Information
+        ) | Out-Null
+    }
+}
+
+function Invoke-BalloonClick {
+    # One handler for every balloon: it does what the most recent balloon was for
+    $action = $script:balloonAction
+    if (-not $action) { return }
+    if ($action.Kind -eq 'notification') {
+        Show-NotificationDialog -Message $action.Message -RemoteEndpoint $action.RemoteEndpoint
+    }
+    else {
+        Show-ConsoleWindow
+    }
+}
+
+function Show-TrayBalloon {
+    # Shows a balloon (if the tray is in use) and sets what clicking it does
+    param([string]$Title, [string]$Text, [string]$Icon = 'Info', [hashtable]$Action = @{ Kind = 'console' })
+    if (-not $script:notifyIcon) { return }
+    $script:balloonAction = $Action
+    $script:notifyIcon.ShowBalloonTip(5000, $Title, $Text, [System.Windows.Forms.ToolTipIcon]::$Icon)
 }
 
 function Initialize-SystemTray {
@@ -670,17 +870,11 @@ function Initialize-SystemTray {
     # Add menu items
     $showItem = New-Object System.Windows.Forms.ToolStripMenuItem
     $showItem.Text = "Show Console"
-    $showItem.add_Click({
-        param($sender, $e)
-        Show-ConsoleWindow
-    }.GetNewClosure())
+    $showItem.add_Click({ param($sender, $e) Show-ConsoleWindow })
     
     $hideItem = New-Object System.Windows.Forms.ToolStripMenuItem
     $hideItem.Text = "Hide Console"
-    $hideItem.add_Click({
-        param($sender, $e)
-        Hide-ConsoleWindow
-    }.GetNewClosure())
+    $hideItem.add_Click({ param($sender, $e) Hide-ConsoleWindow })
     
     $statusItem = New-Object System.Windows.Forms.ToolStripMenuItem
     $statusItem.Text = "Status: Running on port $Port"
@@ -688,42 +882,18 @@ function Initialize-SystemTray {
     
     $restartItem = New-Object System.Windows.Forms.ToolStripMenuItem
     $restartItem.Text = "Restart NetPaste"
-    $restartItem.add_Click({
-        param($sender, $e)
-        Write-Host "Restart button clicked - setting flags" -ForegroundColor Yellow
-        $script:shouldRestart = $true
-        $script:shouldStop = $true
-        Write-Host "Flags set: shouldRestart=$($script:shouldRestart), shouldStop=$($script:shouldStop)" -ForegroundColor Yellow
-    }.GetNewClosure())
+    $restartItem.add_Click({ param($sender, $e) Request-TrayRestart })
     
     $separatorItem1 = New-Object System.Windows.Forms.ToolStripSeparator
     $separatorItem2 = New-Object System.Windows.Forms.ToolStripSeparator
 
     $clearSecretItem = New-Object System.Windows.Forms.ToolStripMenuItem
     $clearSecretItem.Text = "Clear Client Pairings"
-    $clearSecretItem.add_Click({
-        param($sender, $e)
-        if (Clear-AllPairings) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "All client pairings have been cleared. Each client must pair again with: netpaste --pair",
-                "NetPaste",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
-        }
-    }.GetNewClosure())
+    $clearSecretItem.add_Click({ param($sender, $e) Invoke-TrayClearPairings })
     
     $exitItem = New-Object System.Windows.Forms.ToolStripMenuItem
     $exitItem.Text = "Exit NetPaste"
-    $exitItem.add_Click({
-        param($sender, $e)
-        $script:shouldStop = $true
-        if ($script:notifyIcon) {
-            $script:notifyIcon.Visible = $false
-            $script:notifyIcon.Dispose()
-        }
-        exit 0
-    }.GetNewClosure())
+    $exitItem.add_Click({ param($sender, $e) Request-TrayExit })
     
     # Add items to context menu
     $contextMenu.Items.Add($statusItem) | Out-Null
@@ -738,15 +908,10 @@ function Initialize-SystemTray {
     $script:notifyIcon.ContextMenuStrip = $contextMenu
     
     # Add double-click to show/hide console
-    $script:notifyIcon.add_DoubleClick({
-        param($sender, $e)
-        if ($script:consoleVisible) {
-            Hide-ConsoleWindow
-        } else {
-            Show-ConsoleWindow
-        }
-    }.GetNewClosure())
-    
+    $script:notifyIcon.add_DoubleClick({ param($sender, $e) Switch-ConsoleWindow })
+
+    # The only balloon click handler
+    $script:notifyIcon.add_BalloonTipClicked({ param($sender, $e) Invoke-BalloonClick })
 }
 
 # Add Win32 console API once
@@ -882,6 +1047,80 @@ function Hide-ConsoleWindow {
     }
 }
 
+function ConvertFrom-RtfFieldText {
+    # The text of an RTF fragment with groups, control words and escapes removed, as
+    # Word reads a field instruction ({\*\fldinst {HYPER}{LINK} ...} reads "HYPERLINK ...")
+    param([string]$Rtf)
+
+    $out = New-Object System.Text.StringBuilder
+    $i = 0
+    while ($i -lt $Rtf.Length) {
+        $c = $Rtf[$i]
+        if ($c -eq '{' -or $c -eq '}' -or $c -eq "`r" -or $c -eq "`n") { $i++; continue }
+        if ($c -ne '\') { [void]$out.Append($c); $i++; continue }
+        $next = if ($i + 1 -lt $Rtf.Length) { $Rtf[$i + 1] } else { '' }
+        if ($next -eq '\' -or $next -eq '{' -or $next -eq '}') { [void]$out.Append($next); $i += 2; continue }
+        if ($next -eq "'") {
+            $hex = $Rtf.Substring($i + 2, [Math]::Min(2, $Rtf.Length - $i - 2))
+            $value = 0
+            if ([int]::TryParse($hex, [System.Globalization.NumberStyles]::HexNumber, $null, [ref]$value)) { [void]$out.Append([char]$value) }
+            $i += 2 + $hex.Length
+            continue
+        }
+        $m = [regex]::Match($Rtf.Substring($i), '^\\([a-zA-Z]{1,32})(-?\d{1,10})? ?')
+        if ($m.Success) {
+            $word = $m.Groups[1].Value
+            if ($word -ceq 'u' -and $m.Groups[2].Success) {
+                $code = [int]$m.Groups[2].Value
+                if ($code -lt 0) { $code += 65536 }
+                [void]$out.Append([char]$code)
+            }
+            elseif ($word -in @('par', 'line', 'tab', 'sect')) { [void]$out.Append(' ') }
+            $i += $m.Length
+            continue
+        }
+        # Other control symbols (\*, \~, \-, ...)
+        if ($next -eq '~') { [void]$out.Append(' ') }
+        $i += 2
+    }
+    return $out.ToString()
+}
+
+function Test-RtfSafe {
+    # Returns $null when the RTF has no active content, otherwise why it was refused.
+    # Refuses embedded or linked objects and templates, and any field other than a
+    # HYPERLINK to an http(s) or mailto address (DDEAUTO, INCLUDETEXT, INCLUDEPICTURE ...
+    # are how RTF documents run commands or fetch remote files).
+    param([string]$Rtf)
+
+    # A control word is a backslash not itself escaped: an even number of backslashes before it
+    # (C:\\template in RTF is the text C:\template, not the \template control word)
+    $active = [regex]::Match($Rtf, '(?<!\\)(?:\\\\)*\\(object|objdata|objclass|objemb|objlink|objautlink|objupdate|objocx|datastore|template)(?![a-zA-Z])',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($active.Success) { return "it contains \$($active.Groups[1].Value.ToLowerInvariant()) (embedded or linked content)" }
+
+    foreach ($field in [regex]::Matches($Rtf, '(?<!\\)(?:\\\\)*(?<word>\\fldinst)(?![a-zA-Z])', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        # The instruction runs to the end of the group that holds \fldinst
+        $depth = 0
+        $start = $field.Groups['word'].Index
+        $j = $start
+        while ($j -lt $Rtf.Length) {
+            $ch = $Rtf[$j]
+            if ($ch -eq '\') { $j += 2; continue }
+            if ($ch -eq '{') { $depth++ }
+            elseif ($ch -eq '}') { if ($depth -eq 0) { break }; $depth-- }
+            $j++
+        }
+        $instruction = (ConvertFrom-RtfFieldText -Rtf $Rtf.Substring($start, $j - $start)).Trim()
+        $instruction = [regex]::Replace($instruction, '\s+', ' ')
+        if ($instruction -notmatch '^HYPERLINK "(?:https?://|mailto:)[^"\s]*"(?: \\[lmnot](?: "[^"]*")?)*$') {
+            $shown = if ($instruction.Length -gt 60) { $instruction.Substring(0, 60) + '...' } else { $instruction }
+            return "it contains a field other than an http(s)/mailto link: $shown"
+        }
+    }
+    return $null
+}
+
 function ConvertFrom-RichText {
     # The HTML, RTF and plain text of what is in a RichTextBox, after the user edited
     # the formatted copy in the paste dialog. Walks a hidden copy character by
@@ -1001,7 +1240,8 @@ function Show-PasteDialog {
     # (ConvertFrom-RichText), so Slack, Gmail, Docs and Word paste what was edited.
     # Sets $script:editedText and, for formatted text, $script:editedHtml,
     # $script:editedRtf and $script:pasteFormats (the ticked ones of 'text', 'html', 'rtf')
-    param([string]$Data, [string]$RemoteEndpoint, [string]$Html, [string]$Rtf)
+    # -Warning is shown in red above the text (e.g. why the formatted copies were dropped)
+    param([string]$Data, [string]$RemoteEndpoint, [string]$Html, [string]$Rtf, [string]$Warning)
 
     $rich = [bool]$Rtf
     $script:pasteFormats = @('text')
@@ -1034,6 +1274,16 @@ function Show-PasteDialog {
         }
         else {
             $label.Text = "Received $($Data.Length) characters from $RemoteEndpoint`nEdit the text below if needed, then click 'Copy to Clipboard' or 'Cancel':"
+        }
+        $textTop = 55
+        if ($Warning) {
+            $warningLabel = New-Object System.Windows.Forms.Label
+            $warningLabel.Location = New-Object System.Drawing.Point(10, 50)
+            $warningLabel.Size = New-Object System.Drawing.Size(660, 32)
+            $warningLabel.ForeColor = [System.Drawing.Color]::DarkRed
+            $warningLabel.Text = $Warning
+            $form.Controls.Add($warningLabel)
+            $textTop = 85
         }
 
         $codeFont = New-Object System.Drawing.Font("Cascadia Code", 11)
@@ -1170,8 +1420,8 @@ function Show-PasteDialog {
             $textBox.Text = $Data
             $textBox.SelectionStart = 0
             $textBox.SelectionLength = 0
-            $textBox.Location = New-Object System.Drawing.Point(10, 55)
-            $textBox.Size = New-Object System.Drawing.Size(660, 380)
+            $textBox.Location = New-Object System.Drawing.Point(10, $textTop)
+            $textBox.Size = New-Object System.Drawing.Size(660, (435 - $textTop))
             $textBox.Anchor = $anchorAll
             $form.Controls.Add($textBox)
         }
@@ -1190,10 +1440,16 @@ function Show-PasteDialog {
         $cancelButton.Anchor = $anchorBottomRight
         $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
 
-        # Nothing ticked means nothing to copy
+        # Copy stays disabled for the first second (a key press already on its way cannot
+        # approve), and while nothing is ticked there is nothing to copy
         if ($rich) {
-            $updateCopy = { $copyButton.Enabled = [bool]($checks.Values | Where-Object { $_.Checked }) }.GetNewClosure()
+            $anyChecked = { [bool]($checks.Values | Where-Object { $_.Checked }) }.GetNewClosure()
+            $copyGate = Add-ApprovalDelay -Form $form -Button $copyButton -CanEnable $anyChecked
+            $updateCopy = { $copyButton.Enabled = $copyGate.Open -and (& $anyChecked) }.GetNewClosure()
             foreach ($check in $checks.Values) { $check.add_CheckedChanged($updateCopy) }
+        }
+        else {
+            Add-ApprovalDelay -Form $form -Button $copyButton | Out-Null
         }
 
         $form.Controls.Add($label)
@@ -1254,180 +1510,243 @@ function Show-PasteDialog {
     }
 }
 
+function Add-ApprovalDelay {
+    # Keeps the approving button disabled for the first second the dialog is up, so a key
+    # press already on its way (the user was typing elsewhere) cannot approve it. Returns a
+    # table whose Open entry turns true once the second has passed. -CanEnable decides
+    # whether the button may be enabled then; -FocusButton moves focus to it when it is.
+    param(
+        [System.Windows.Forms.Form]$Form,
+        [System.Windows.Forms.Button]$Button,
+        [scriptblock]$CanEnable,
+        [switch]$FocusButton
+    )
+
+    $gate = @{ Open = $false }
+    $Button.Enabled = $false
+    $timer = New-Object System.Windows.Forms.Timer
+    $timer.Interval = 1000
+    $focus = [bool]$FocusButton
+    # Closures only read these captured objects or change their properties
+    $timer.add_Tick({
+        $timer.Stop()
+        $gate.Open = $true
+        $Button.Enabled = if ($CanEnable) { [bool](& $CanEnable) } else { $true }
+        if ($focus -and $Button.Enabled) { $Button.Focus() | Out-Null }
+    }.GetNewClosure())
+    $Form.add_Shown({ $timer.Start() }.GetNewClosure())
+    $Form.add_FormClosed({ $timer.Stop(); $timer.Dispose() }.GetNewClosure())
+    return $gate
+}
+
+function Show-ApprovalDialog {
+    # Yes/No dialog for a client request. Normal requests default to Yes; -Danger shows a
+    # red warning and defaults to No. Either way Yes cannot be pressed for the first second.
+    # Falls back to a console prompt if the form cannot be shown.
+    param(
+        [string]$Title,
+        [string]$Message,
+        [string]$Detail,
+        [string]$YesText = "Yes",
+        [string]$NoText = "No",
+        [switch]$Danger
+    )
+
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+
+        $form = New-Object System.Windows.Forms.Form
+        $form.Text = $Title
+        $form.Size = New-Object System.Drawing.Size(560, 290)
+        $form.StartPosition = "CenterScreen"
+        $form.TopMost = $true
+        $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
+        $form.Icon = if ($Danger) { [System.Drawing.SystemIcons]::Warning } else { [System.Drawing.SystemIcons]::Question }
+
+        $label = New-Object System.Windows.Forms.Label
+        $label.Location = New-Object System.Drawing.Point(12, 12)
+        $label.Size = New-Object System.Drawing.Size(520, 95)
+        $label.Text = $Message
+        if ($Danger) {
+            $label.ForeColor = [System.Drawing.Color]::DarkRed
+            $label.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+        }
+        $form.Controls.Add($label)
+
+        # The full path or URL, scrollable, so nothing hides past the edge of the dialog
+        $detailBox = New-Object System.Windows.Forms.TextBox
+        $detailBox.Location = New-Object System.Drawing.Point(12, 110)
+        $detailBox.Size = New-Object System.Drawing.Size(520, 80)
+        $detailBox.Multiline = $true
+        $detailBox.ReadOnly = $true
+        $detailBox.WordWrap = $true
+        $detailBox.ScrollBars = "Vertical"
+        $detailBox.TabStop = $false
+        $detailBox.Text = $Detail
+        if ($Danger) { $detailBox.BackColor = [System.Drawing.Color]::MistyRose }
+        $form.Controls.Add($detailBox)
+
+        $yesButton = New-Object System.Windows.Forms.Button
+        $yesButton.Location = New-Object System.Drawing.Point(312, 205)
+        $yesButton.Size = New-Object System.Drawing.Size(105, 30)
+        $yesButton.Text = $YesText
+        $yesButton.DialogResult = [System.Windows.Forms.DialogResult]::Yes
+
+        $noButton = New-Object System.Windows.Forms.Button
+        $noButton.Location = New-Object System.Drawing.Point(427, 205)
+        $noButton.Size = New-Object System.Drawing.Size(105, 30)
+        $noButton.Text = $NoText
+        $noButton.DialogResult = [System.Windows.Forms.DialogResult]::No
+
+        $form.Controls.Add($yesButton)
+        $form.Controls.Add($noButton)
+        $form.CancelButton = $noButton
+        if ($Danger) {
+            $form.AcceptButton = $noButton
+            $form.ActiveControl = $noButton
+            Add-ApprovalDelay -Form $form -Button $yesButton | Out-Null
+        }
+        else {
+            $form.AcceptButton = $yesButton
+            # Focus waits on the (read-only) detail box, not on No, until Yes is enabled and focused
+            $form.ActiveControl = $detailBox
+            Add-ApprovalDelay -Form $form -Button $yesButton -FocusButton | Out-Null
+        }
+        $form.add_Shown({ $form.Activate(); Set-WindowForeground -Handle $form.Handle }.GetNewClosure())
+
+        $result = $form.ShowDialog()
+        $form.Dispose()
+        return ($result -eq [System.Windows.Forms.DialogResult]::Yes)
+    }
+    catch {
+        Write-Host "`n=== $Title ===" -ForegroundColor Yellow
+        Write-Host $Message -ForegroundColor $(if ($Danger) { 'Red' } else { 'Cyan' })
+        Write-Host $Detail -ForegroundColor White
+        do {
+            $response = Read-Host "$($YesText)? (y/n)"
+        } while ($response -notmatch '^[yn]$')
+        return ($response -eq 'y')
+    }
+}
+
 function Show-FileExplorerDialog {
     param([string]$Path, [string]$RemoteEndpoint)
 
-    $message = "File Explorer request received from $RemoteEndpoint`n`nPath: $Path`n`nDo you want to open this location in File Explorer?"
+    $what = if (Test-Path -LiteralPath $Path -PathType Leaf) { "show this file in File Explorer" } else { "open this location in File Explorer" }
+    return (Show-ApprovalDialog -Title "Net Paste - File Explorer Request" -Detail $Path `
+        -Message "File Explorer request received from $RemoteEndpoint.`n`nDo you want to $($what)?")
+}
 
-    try {
-        # Try Windows Forms MessageBox first (more compatible)
-        [System.Reflection.Assembly]::LoadWithPartialName("System.Windows.Forms") | Out-Null
-        $result = [System.Windows.Forms.MessageBox]::Show(
-            $message,
-            "Net Paste - File Explorer Request",
-            [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Question,
-            [System.Windows.Forms.MessageBoxDefaultButton]::Button1,
-            [System.Windows.Forms.MessageBoxOptions]::ServiceNotification
-        )
-        $success = ($result -eq [System.Windows.Forms.DialogResult]::Yes)
-    }
-    catch {
-        Write-Host "DEBUG: Windows Forms failed, trying WPF MessageBox: $($_.Exception.Message)" -ForegroundColor Yellow
-        try {
-            # Fallback to WPF MessageBox
-            $result = [System.Windows.MessageBox]::Show(
-                $message,
-                "Net Paste - File Explorer Request",
-                [System.Windows.MessageBoxButton]::YesNo,
-                [System.Windows.MessageBoxImage]::Question
-            )
-            $success = ($result -eq [System.Windows.MessageBoxResult]::Yes)
-        }
-        catch {
-            Write-Host "`n=== FILE EXPLORER REQUEST ===" -ForegroundColor Yellow
-            Write-Host "From: $RemoteEndpoint" -ForegroundColor Cyan
-            Write-Host "Path: $Path" -ForegroundColor Cyan
-            Write-Host "=============================" -ForegroundColor Yellow
-            
-            do {
-                $response = Read-Host "Open in File Explorer? (y/n)"
-            } while ($response -notmatch '^[yn]$')
-            
-            $success = ($response -eq 'y')
-        }
-    }
+# Types that run a program, script or shell handler when opened, rather than showing a document
+$script:DangerousExtensions = @(
+    'exe', 'com', 'bat', 'cmd', 'ps1', 'psm1', 'psd1', 'ps1xml', 'psc1', 'pssc', 'vbs', 'vbe', 'vb',
+    'js', 'jse', 'wsf', 'wsh', 'wsc', 'msi', 'msp', 'mst', 'scr', 'pif', 'lnk', 'url', 'hta', 'cpl',
+    'reg', 'jar', 'appref-ms', 'application', 'library-ms', 'search-ms', 'searchconnector-ms',
+    'settingcontent-ms', 'msc', 'gadget', 'inf', 'scf', 'chm', 'xbap', 'vsto', 'appx', 'appxbundle',
+    'msix', 'msixbundle', 'diagcab', 'website', 'shs', 'sct', 'xll', 'msh', 'msh1', 'msh2', 'mshxml',
+    'ins', 'isp', 'job', 'ws', 'theme', 'themepack', 'desktopthemepackfile', 'mof', 'printerexport'
+)
 
-    return $success
+function Test-DangerousFileType {
+    param([string]$Path)
+    # Windows ignores trailing dots and spaces, so "x.exe." opens as x.exe
+    $name = [System.IO.Path]::GetFileName($Path.TrimEnd('.', ' '))
+    $extension = [System.IO.Path]::GetExtension($name).TrimStart('.').ToLowerInvariant()
+    return ($extension -and $script:DangerousExtensions -contains $extension)
 }
 
 function Show-FileOpenDialog {
     param([string]$Path, [string]$RemoteEndpoint)
 
-    $message = "File open request received from $RemoteEndpoint`n`nFile: $Path`n`nDo you want to open this file with its default application?"
-
-    try {
-        # Try Windows Forms MessageBox first (more compatible)
-        [System.Reflection.Assembly]::LoadWithPartialName("System.Windows.Forms") | Out-Null
-        $result = [System.Windows.Forms.MessageBox]::Show(
-            $message,
-            "Net Paste - File Open Request",
-            [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Question,
-            [System.Windows.Forms.MessageBoxDefaultButton]::Button1,
-            [System.Windows.Forms.MessageBoxOptions]::ServiceNotification
-        )
-        $success = ($result -eq [System.Windows.Forms.DialogResult]::Yes)
+    if (Test-DangerousFileType -Path $Path) {
+        return (Show-ApprovalDialog -Title "Net Paste - WARNING: this file runs a program" -Detail $Path -Danger `
+            -YesText "Run it" -NoText "Don't open" `
+            -Message "$RemoteEndpoint asks to open a file that RUNS A PROGRAM on this PC (a program, script or shortcut), not a document.`n`nOpen it only if you expected exactly this file and trust it.")
     }
-    catch {
-        Write-Host "DEBUG: Windows Forms failed, trying WPF MessageBox: $($_.Exception.Message)" -ForegroundColor Yellow
-        try {
-            # Fallback to WPF MessageBox
-            $result = [System.Windows.MessageBox]::Show(
-                $message,
-                "Net Paste - File Open Request",
-                [System.Windows.MessageBoxButton]::YesNo,
-                [System.Windows.MessageBoxImage]::Question
-            )
-            $success = ($result -eq [System.Windows.MessageBoxResult]::Yes)
-        }
-        catch {
-            Write-Host "`n=== FILE OPEN REQUEST ===" -ForegroundColor Yellow
-            Write-Host "From: $RemoteEndpoint" -ForegroundColor Cyan
-            Write-Host "File: $Path" -ForegroundColor Cyan
-            Write-Host "=========================" -ForegroundColor Yellow
-            
-            do {
-                $response = Read-Host "Open file with default application? (y/n)"
-            } while ($response -notmatch '^[yn]$')
-            
-            $success = ($response -eq 'y')
-        }
-    }
-
-    return $success
+    return (Show-ApprovalDialog -Title "Net Paste - File Open Request" -Detail $Path `
+        -Message "File open request received from $RemoteEndpoint.`n`nDo you want to open this file with its default application?")
 }
 
 function Open-File {
     param([string]$WindowsPath)
 
     try {
-        if (Test-Path $WindowsPath) {
-            # Open file with default application
-            Start-Process -FilePath $WindowsPath -WindowStyle Normal
+        if (Test-Path -LiteralPath $WindowsPath) {
+            # ShellExecute directly: Start-Process -FilePath treats [ ] as wildcards
+            $info = New-Object System.Diagnostics.ProcessStartInfo
+            $info.FileName = $WindowsPath
+            $info.UseShellExecute = $true
+            [System.Diagnostics.Process]::Start($info) | Out-Null
             return $true
         } else {
+            Write-Host "File not found: $WindowsPath" -ForegroundColor Yellow
             return $false
         }
     }
     catch {
+        Write-Host "Could not open $($WindowsPath): $($_.Exception.Message)" -ForegroundColor Red
         return $false
     }
+}
+
+function Test-WebUrl {
+    # True for an absolute http, https or mailto URL. Anything else (another scheme, a bare
+    # path, a UNC path) can start a program or make Windows send credentials to a host.
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url) -or $Url -match '[\x00-\x1f\x7f]') { return $false }
+    if ($Url.StartsWith('\\') -or $Url.StartsWith('//')) { return $false }
+    $uri = $null
+    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$uri)) { return $false }
+    if ($uri.Scheme -notin @('http', 'https', 'mailto')) { return $false }
+    # The parsed scheme must be what the string starts with (no leading tricks)
+    return $Url.TrimStart().StartsWith("$($uri.Scheme):", [System.StringComparison]::OrdinalIgnoreCase)
 }
 
 function Show-UrlOpenDialog {
     param([string]$Url, [string]$RemoteEndpoint)
 
-    $message = "URL open request received from $RemoteEndpoint`n`nURL: $Url`n`nDo you want to open this URL in your default browser?"
-
-    try {
-        # Try Windows Forms MessageBox first (more compatible)
-        [System.Reflection.Assembly]::LoadWithPartialName("System.Windows.Forms") | Out-Null
-        $result = [System.Windows.Forms.MessageBox]::Show(
-            $message,
-            "Net Paste - URL Open Request",
-            [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Question,
-            [System.Windows.Forms.MessageBoxDefaultButton]::Button1,
-            [System.Windows.Forms.MessageBoxOptions]::ServiceNotification
-        )
-        $success = ($result -eq [System.Windows.Forms.DialogResult]::Yes)
+    if (-not (Test-WebUrl -Url $Url)) {
+        return (Show-ApprovalDialog -Title "Net Paste - WARNING: not a web link" -Detail $Url -Danger `
+            -YesText "Open anyway" -NoText "Don't open" `
+            -Message "$RemoteEndpoint asks to open something that is NOT an http, https or mailto link.`n`nOpening it may RUN A PROGRAM on this PC or SEND YOUR WINDOWS CREDENTIALS to another computer. Open it only if you know exactly what it is.")
     }
-    catch {
-        Write-Host "DEBUG: Windows Forms failed, trying WPF MessageBox: $($_.Exception.Message)" -ForegroundColor Yellow
-        try {
-            # Fallback to WPF MessageBox
-            $result = [System.Windows.MessageBox]::Show(
-                $message,
-                "Net Paste - URL Open Request",
-                [System.Windows.MessageBoxButton]::YesNo,
-                [System.Windows.MessageBoxImage]::Question
-            )
-            $success = ($result -eq [System.Windows.MessageBoxResult]::Yes)
-        }
-        catch {
-            Write-Host "`n=== URL OPEN REQUEST ===" -ForegroundColor Yellow
-            Write-Host "From: $RemoteEndpoint" -ForegroundColor Cyan
-            Write-Host "URL: $Url" -ForegroundColor Cyan
-            Write-Host "=======================" -ForegroundColor Yellow
-            
-            do {
-                $response = Read-Host "Open URL in default browser? (y/n)"
-            } while ($response -notmatch '^[yn]$')
-            
-            $success = ($response -eq 'y')
-        }
-    }
-
-    return $success
+    return (Show-ApprovalDialog -Title "Net Paste - URL Open Request" -Detail $Url `
+        -Message "URL open request received from $RemoteEndpoint.`n`nDo you want to open this URL in your default browser?")
 }
 
 function Open-Url {
     param([string]$Url)
 
     try {
-        # Open URL in default browser
-        Start-Process $Url
+        # Open URL in default browser (ShellExecute, as Start-Process did)
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $Url
+        $info.UseShellExecute = $true
+        [System.Diagnostics.Process]::Start($info) | Out-Null
         return $true
     }
     catch {
+        Write-Host "Could not open URL: $($_.Exception.Message)" -ForegroundColor Red
         return $false
     }
+}
+
+function Test-VSCodeSafePath {
+    # code is code.cmd, run through cmd.exe: these characters would let a path break out of
+    # its quotes or expand variables there, so such paths are refused
+    param([string]$Path)
+    return -not ([string]::IsNullOrEmpty($Path) -or $Path -match '["%^&|<>\x00-\x1f\x7f]')
 }
 
 function Open-InVSCode {
     param([string]$Path)
     try {
+        if (-not (Test-VSCodeSafePath -Path $Path)) {
+            throw "path contains characters that are unsafe to pass to code.cmd"
+        }
         # Check if VS Code is available
         $codePath = Get-Command code -ErrorAction SilentlyContinue
         if (-not $codePath) {
@@ -1499,8 +1818,10 @@ function Show-VSCodeDialog {
     
     $form.AcceptButton = $openButton
     $form.CancelButton = $cancelButton
+    Add-ApprovalDelay -Form $form -Button $openButton -FocusButton | Out-Null
     
     $result = $form.ShowDialog()
+    $form.Dispose()
     return ($result -eq [System.Windows.Forms.DialogResult]::OK)
 }
 
@@ -1680,6 +2001,12 @@ function Show-FilePickerDialog {
 
             # Read file and encode as base64
             try {
+                $size = (New-Object System.IO.FileInfo($filePath)).Length
+                if ($size -gt $script:MaxFileBytes) {
+                    $message = "The file is $([Math]::Round($size / 1MB, 1)) MB; NetPaste sends files up to $([Math]::Round($script:MaxFileBytes / 1MB)) MB"
+                    Write-Host $message -ForegroundColor Red
+                    return @{success = $false; error = $message}
+                }
                 $fileBytes = [System.IO.File]::ReadAllBytes($filePath)
                 $base64Content = [Convert]::ToBase64String($fileBytes)
                 $fileName = [System.IO.Path]::GetFileName($filePath)
@@ -1708,27 +2035,11 @@ function Show-Notification {
     param([string]$Message, [string]$RemoteEndpoint)
 
     try {
-        Write-Host "Show-Notification called with Message: '$Message', RemoteEndpoint: '$RemoteEndpoint'" -ForegroundColor Cyan
+        Write-Host "Notification from $RemoteEndpoint ($($Message.Length) characters)" -ForegroundColor Cyan
         
-        # Use the existing tray icon if available for balloon tip
+        # Use the existing tray icon if available for balloon tip; clicking it opens the message
         if ($script:notifyIcon) {
-            # Remove any existing balloon click handler
-            $script:notifyIcon.remove_BalloonTipClicked($script:notificationClickHandler) 2>$null
-            
-            # Capture the values in local variables for the closure
-            $capturedMessage = $Message
-            $capturedEndpoint = $RemoteEndpoint
-            
-            # Create new balloon click handler that shows the dialog
-            $script:notificationClickHandler = {
-                Write-Host "Balloon clicked - Message: '$capturedMessage', Endpoint: '$capturedEndpoint'" -ForegroundColor Magenta
-                Show-NotificationDialog -Message $capturedMessage -RemoteEndpoint $capturedEndpoint
-            }.GetNewClosure()
-            
-            # Add the balloon click handler
-            $script:notifyIcon.add_BalloonTipClicked($script:notificationClickHandler)
-            
-            # Show the balloon tip
+            $script:balloonAction = @{ Kind = 'notification'; Message = $Message; RemoteEndpoint = $RemoteEndpoint }
             $script:notifyIcon.ShowBalloonTip(
                 10000,  # Duration in milliseconds
                 "NetPaste Notification", 
@@ -1901,44 +2212,25 @@ function Get-SshfsDriveLetter {
         else {
             Write-Host "No SSHFS mount found for $RemoteIP (no SSHFS mappings or sshfs.exe processes visible), defaulting to F:" -ForegroundColor Yellow
         }
+        Write-Warning ("GUESSING DRIVE F: for client $RemoteIP. No SSHFS mount matches this client, so its path " +
+            "is looked up on F:, which may be a local disk or another machine's mount. Check the dialog's path before approving.")
         return "F:"
     }
 }
 
-function Test-JsonMessage {
-    param([string]$Data)
-    
-    try {
-        $msg = $Data | ConvertFrom-Json
-        return $msg.type -ne $null
-    }
-    catch {
-        return $false
-    }
-}
-
-function Get-MessageType {
-    param([string]$Data)
-    
-    try {
-        $msg = $Data | ConvertFrom-Json
-        return $msg.type
-    }
-    catch {
-        return "paste"  # Default to paste for non-JSON messages
-    }
-}
-
 function Get-MessageData {
+    # A message is one JSON object with a string "type"; anything else returns $null
+    # (a JSON array would otherwise run one handler per element). Strings are kept as sent.
     param([string]$Data)
     
     try {
-        return $Data | ConvertFrom-Json
+        $msg = ConvertFrom-JsonObject -Json $Data
     }
     catch {
-        # Return as paste message for backwards compatibility
-        return @{type = "paste"; text = $Data}
+        return $null
     }
+    if ($msg.type -isnot [string] -or -not $msg.type) { return $null }
+    return $msg
 }
 
 function Convert-UnixToWindowsPath {
@@ -1962,13 +2254,9 @@ function Convert-UnixToWindowsPath {
         "F:"  # Default fallback
     }
 
-    # Convert to Windows path with detected drive
+    # Convert to Windows path with detected drive. A file stays a file path: Open-FileExplorer
+    # shows it selected in its folder instead of opening it.
     $windowsPath = "$driveLetter\$($UnixPath -replace "/", "\")"
-
-    # If path points to a file, use its parent directory (explorer needs a directory)
-    if ((Test-Path $windowsPath -PathType Leaf)) {
-        $windowsPath = Split-Path $windowsPath -Parent
-    }
 
     return $windowsPath
 }
@@ -2071,10 +2359,7 @@ function Get-ClientWindowsPath {
                 Write-Host "Rejected Windows path from $RemoteEndpoint`: $windowsPath" -ForegroundColor Red
                 return $null
             }
-            # Explorer needs a directory
-            if ($Directory -and (Test-Path -LiteralPath $windowsPath -PathType Leaf)) {
-                $windowsPath = Split-Path $windowsPath -Parent
-            }
+            # A file path is kept: Open-FileExplorer selects files instead of opening them
             return $windowsPath
         }
         Write-Host "Client $RemoteEndpoint is WSL on another machine; using SSHFS path translation" -ForegroundColor Yellow
@@ -2094,8 +2379,24 @@ function Open-FileExplorer {
         $shell = New-Object -ComObject "Shell.Application"
         $beforeHwnds = @($shell.Windows() | ForEach-Object { $_.HWND })
 
-        # Launch explorer (works for both local and network paths)
-        Start-Process -FilePath "explorer.exe" -ArgumentList "`"$WindowsPath`""
+        # Launch explorer (works for both local and network paths). A folder is opened; a file
+        # is only shown, selected in its folder (explorer.exe <file> would run it). Both tests
+        # use -LiteralPath so [ ] in names are not wildcards; a path that is neither is refused.
+        if ($WindowsPath.Contains('"')) {
+            Write-Host "Refused explorer path with a quote: $WindowsPath" -ForegroundColor Red
+            return $false
+        }
+        if (Test-Path -LiteralPath $WindowsPath -PathType Container) {
+            Start-Process -FilePath "explorer.exe" -ArgumentList "`"$WindowsPath`""
+        }
+        elseif (Test-Path -LiteralPath $WindowsPath -PathType Leaf) {
+            Start-Process -FilePath "explorer.exe" -ArgumentList "/select,`"$WindowsPath`""
+        }
+        else {
+            Write-Host "Path not found: $WindowsPath" -ForegroundColor Yellow
+            Show-TrayBalloon -Title "NetPaste" -Text "Path not found: $WindowsPath" -Icon Warning
+            return $false
+        }
 
         # Poll for the new window (up to 3 seconds)
         $newHwnd = $null
@@ -2145,6 +2446,11 @@ function Set-ClipboardText {
     param([string]$Text, [string]$Html, [string]$Rtf)
 
     if (-not $PSCmdlet.ShouldProcess("Clipboard", "Set text content")) { return }
+    if (-not $Text -and -not $Html -and -not $Rtf) {
+        # Clipboard.SetText throws for an empty string
+        Write-Host "Nothing to copy (empty text); clipboard left unchanged" -ForegroundColor Yellow
+        return
+    }
     if (-not $Html -and -not $Rtf) {
         [System.Windows.Forms.Clipboard]::SetText($Text)
         return
@@ -2178,6 +2484,412 @@ function Get-LocalIPAddress {
     }
 
     return $ips
+}
+
+function Send-ClientResponse {
+    # One response line, encrypted under the session key (plain JSON without one: -NoEncrypt)
+    param([System.Net.Sockets.NetworkStream]$Stream, [string]$Json, [byte[]]$KeyBytes)
+
+    $line = if ($KeyBytes) { Encrypt-DHData -Data $Json -KeyBytes $KeyBytes } else { $Json }
+    if (-not $line) { throw "Could not encrypt the response" }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($line + "`n")
+    $Stream.Write($bytes, 0, $bytes.Length)
+    $Stream.Flush()
+}
+
+function Invoke-ClientMessage {
+    # Runs one message from an authenticated client (or any client under -NoEncrypt)
+    param($MessageData, [string]$ReceivedText, [System.Net.Sockets.NetworkStream]$Stream, [byte[]]$SessionKey, [string]$RemoteEndpoint)
+
+    $messageType = $MessageData.type
+    Write-Host "Processing message type: $messageType" -ForegroundColor Cyan
+
+    switch ($messageType) {
+        "restart" {
+            Write-Host "Restart request received" -ForegroundColor Yellow
+            exit 42  # Special exit code to signal restart
+        }
+        "get_text" {
+            Write-Host "Text input request received" -ForegroundColor Yellow
+            $prompt = if ($MessageData.prompt) { [string]$MessageData.prompt } else { "Enter text:" }
+            $result = Show-TextInputDialog -Prompt $prompt -RemoteEndpoint $RemoteEndpoint
+
+            if ($result.success) {
+                $response = @{ type = "text_response"; status = "success"; text = $result.text }
+            } elseif ($result.cancelled) {
+                $response = @{ type = "text_response"; status = "cancelled" }
+            } else {
+                $response = @{ type = "text_response"; status = "error"; message = $(if ($result.error) { $result.error } else { "Unknown error" }) }
+            }
+            Send-ClientResponse -Stream $Stream -Json ($response | ConvertTo-Json -Compress) -KeyBytes $SessionKey
+            Write-Host "Sent text response to client" -ForegroundColor Green
+        }
+        "get_file" {
+            Write-Host "File request received" -ForegroundColor Yellow
+            $result = Show-FilePickerDialog -RemoteEndpoint $RemoteEndpoint
+
+            if ($result.success) {
+                Write-Host "Sending file: $($result.filename) ($([Math]::Round($result.content.Length / 1024, 2)) KB base64)" -ForegroundColor Green
+                # Built by hand: the base64 needs no escaping, and ConvertTo-Json on a string
+                # of up to ~133 MB is slow and may hit serializer limits on 5.1
+                $json = '{"type":"file_response","status":"success","filename":' +
+                    (ConvertTo-Json -InputObject ([string]$result.filename) -Compress) +
+                    ',"content":"' + $result.content + '"}'
+            } elseif ($result.cancelled) {
+                $json = @{ type = "file_response"; status = "cancelled" } | ConvertTo-Json -Compress
+            } else {
+                $json = @{ type = "file_response"; status = "error"; message = $(if ($result.error) { $result.error } else { "Unknown error" }) } | ConvertTo-Json -Compress
+            }
+            Send-ClientResponse -Stream $Stream -Json $json -KeyBytes $SessionKey
+            Write-Host "Sent file response to client" -ForegroundColor Green
+        }
+        "explorer" {
+            $windowsPath = Get-ClientWindowsPath -MessageData $MessageData -RemoteEndpoint $RemoteEndpoint -Directory
+            if ($windowsPath -and (Show-FileExplorerDialog -Path $windowsPath -RemoteEndpoint $RemoteEndpoint)) {
+                Open-FileExplorer -WindowsPath $windowsPath | Out-Null
+            }
+        }
+        "open_file" {
+            $windowsPath = Get-ClientWindowsPath -MessageData $MessageData -RemoteEndpoint $RemoteEndpoint
+            if ($windowsPath -and (Show-FileOpenDialog -Path $windowsPath -RemoteEndpoint $RemoteEndpoint)) {
+                Open-File -WindowsPath $windowsPath | Out-Null
+            }
+        }
+        "open_url" {
+            $url = [string]$MessageData.url
+            if (Show-UrlOpenDialog -Url $url -RemoteEndpoint $RemoteEndpoint) {
+                Open-Url -Url $url | Out-Null
+            }
+        }
+        "vscode" {
+            $windowsPath = Get-ClientWindowsPath -MessageData $MessageData -RemoteEndpoint $RemoteEndpoint
+            if ($windowsPath -and -not (Test-VSCodeSafePath -Path $windowsPath)) {
+                $refusal = "Refused to open in VS Code: the path contains a character that is unsafe to pass to code.cmd (`" % ^ & | < > or a control character): $windowsPath"
+                Write-Host $refusal -ForegroundColor Red
+                Show-TrayBalloon -Title "NetPaste: VS Code request refused" -Text $refusal -Icon Warning
+            }
+            elseif ($windowsPath -and (Show-VSCodeDialog -Path $windowsPath -RemoteEndpoint $RemoteEndpoint)) {
+                Open-InVSCode -Path $windowsPath | Out-Null
+            }
+        }
+        "notification" {
+            $notificationMessage = [string]$MessageData.message
+            if (-not $notificationMessage) { $notificationMessage = "No message content" }
+            Write-Host "Notification received ($($notificationMessage.Length) characters)" -ForegroundColor Yellow
+            Show-Notification -Message $notificationMessage -RemoteEndpoint $RemoteEndpoint | Out-Null
+        }
+        "paste" {
+            # "text" may be empty; only a message without it falls back to the raw message
+            $textToClipboard = if ($null -ne $MessageData.text) { [string]$MessageData.text } else { $ReceivedText }
+            # Formatted text comes with HTML and RTF copies (client --format)
+            $pasteHtml = if ($MessageData.html -is [string]) { $MessageData.html } else { $null }
+            $pasteRtf = if ($MessageData.rtf -is [string]) { $MessageData.rtf } else { $null }
+            $warning = $null
+            if ($pasteRtf) {
+                $why = Test-RtfSafe -Rtf $pasteRtf
+                if ($why) {
+                    # Word would act on embedded objects and fields in the RTF; offer the plain text only
+                    $warning = "The formatted copy was refused because $why. Only the plain text below can be copied."
+                    Write-Host "Refused RTF from $($RemoteEndpoint): $why" -ForegroundColor Red
+                    $pasteRtf = $null
+                    $pasteHtml = $null
+                }
+            }
+            Write-Host "Paste request: $($textToClipboard.Length) characters$(if ($pasteRtf) { ' with formatted copies' })" -ForegroundColor Cyan
+            if (Show-PasteDialog -Data $textToClipboard -RemoteEndpoint $RemoteEndpoint -Html $pasteHtml -Rtf $pasteRtf -Warning $warning) {
+                # The copies the user left ticked
+                $formats = $script:pasteFormats
+                # (edited copies when the user changed the formatted text)
+                Set-ClipboardText `
+                    -Text $(if ($formats -contains 'text') { $script:editedText } else { $null }) `
+                    -Html $(if ($formats -contains 'html') { $script:editedHtml } else { $null }) `
+                    -Rtf $(if ($formats -contains 'rtf') { $script:editedRtf } else { $null })
+            }
+        }
+        default {
+            # Unknown type - treat as paste of the raw message, as before
+            if (Show-PasteDialog -Data $ReceivedText -RemoteEndpoint $RemoteEndpoint) {
+                Set-ClipboardText -Text $script:editedText
+            }
+        }
+    }
+}
+
+function Open-AuthenticatedMessage {
+    # Decrypts the one message of an authenticated connection. Returns @{ Text; Data },
+    # or $null (after logging why) when it is empty, unencrypted, broken or not a message.
+    param([string]$Payload, [byte[]]$SessionKey)
+
+    $Payload = $Payload.Trim()
+    if (-not $Payload) {
+        Write-Host "No data received after DH handshake" -ForegroundColor Yellow
+        return $null
+    }
+    if (-not (Test-EncryptedMessage -Data $Payload)) {
+        Write-Host "Rejected unencrypted data after authentication" -ForegroundColor Red
+        return $null
+    }
+    $text = Decrypt-DHData -EncryptedData $Payload -KeyBytes $SessionKey
+    if (-not $text) {
+        Write-Host "Failed to decrypt data from authenticated client" -ForegroundColor Red
+        # An authenticated client sent something broken: worth surfacing
+        if (-not $script:consoleVisible) { Show-ConsoleWindow }
+        return $null
+    }
+    Write-Host "Decrypted message: $($text.Length) characters" -ForegroundColor Green
+    $data = Get-MessageData -Data $text
+    if (-not $data) {
+        Write-Host "Rejected message: not a single JSON object with a string type" -ForegroundColor Red
+        return $null
+    }
+    return @{ Text = $text; Data = $data }
+}
+
+function Invoke-Connection {
+    # Handles one connection: handshake and authentication (or pairing) under a deadline
+    # and size cap, then one message. The caller closes the client.
+    param([System.Net.Sockets.TcpClient]$Client)
+
+    $remoteEndpoint = $Client.Client.RemoteEndPoint.ToString()
+
+    # Connection balloon, at most one per 30 seconds so a flood of connections cannot spam it
+    if ($script:notifyIcon -and ((Get-Date) - $script:lastConnectionBalloon).TotalSeconds -ge 30) {
+        $script:lastConnectionBalloon = Get-Date
+        Show-TrayBalloon -Title "NetPaste" -Text "Connection from $remoteEndpoint"
+    }
+
+    $stream = $Client.GetStream()
+    $reader = New-ConnectionReader -Stream $stream
+    $preAuthDeadline = (Get-Date).AddSeconds($script:PreAuthSeconds)
+
+    Write-Host "[$(Get-Date -Format 'HH:mm:ss.fff')] Reading data from client $remoteEndpoint..." -ForegroundColor Cyan
+
+    # The first line: a handshake, or (-NoEncrypt only) a plain message
+    $first = Read-FramedMessage -Reader $reader -MaxBytes $script:MaxPreAuthBytes -Deadline $preAuthDeadline `
+        -IdleMs $(if ($NoEncrypt) { 2000 } else { 0 })
+    $firstText = $first.Text
+    if (-not $firstText.Trim()) {
+        Write-Host "No data received from $remoteEndpoint" -ForegroundColor Gray
+        return
+    }
+    Write-Host "Received $($firstText.Length) characters (ended by $($first.End))" -ForegroundColor Gray
+
+    $sessionKey = $null
+    if (Test-DHHandshakeMessage -Data $firstText) {
+        $session = Handle-DHHandshake -Stream $stream -HandshakeData $firstText
+        if (-not $session) {
+            # Before authentication anyone can cause this, so the console stays where it is
+            Write-Host "DH handshake failed" -ForegroundColor Red
+            return
+        }
+
+        # Authenticate with the paired secret (or handle a pairing request)
+        $authLine = (Read-FramedMessage -Reader $reader -MaxBytes $script:MaxPreAuthBytes -Deadline $preAuthDeadline).Text
+        $sessionKey = Handle-Authentication -Stream $stream -Session $session -RemoteEndpoint $remoteEndpoint -Line $authLine
+        if (-not $sessionKey) {
+            Write-Host "No authenticated session - closing connection" -ForegroundColor Yellow
+            return
+        }
+
+        # One message: ends at a newline (clients waiting for a reply) or when the client closes
+        $read = Read-FramedMessage -Reader $reader -MaxBytes $script:MaxMessageBytes `
+            -Deadline (Get-Date).AddSeconds($script:MessageSeconds)
+        $message = Open-AuthenticatedMessage -Payload $read.Text -SessionKey $sessionKey
+        if (-not $message) { return }
+        $receivedText = $message.Text
+        $messageData = $message.Data
+    }
+    # Without a handshake there is no authentication: only allowed with -NoEncrypt
+    elseif (-not $NoEncrypt -or (Test-EncryptedMessage -Data $firstText)) {
+        Write-Host "Rejected message from $remoteEndpoint without DH handshake and authentication" -ForegroundColor Red
+        return
+    }
+    else {
+        Write-Host "Processing unauthenticated message (-NoEncrypt)" -ForegroundColor Yellow
+        $receivedText = $firstText
+        $messageData = $null
+        if ($first.End -eq 'newline') {
+            $messageData = Get-MessageData -Data $firstText
+            if (-not $messageData) {
+                # Legacy plain text: the whole connection is the message, newlines included
+                $rest = $null
+                try {
+                    $rest = Read-FramedMessage -Reader $reader -MaxBytes $script:MaxMessageBytes `
+                        -Deadline (Get-Date).AddSeconds($script:MessageSeconds) -UntilClose -IdleMs 2000
+                }
+                catch { $rest = $null }
+                if ($rest -and $rest.Text) { $receivedText = $firstText + "`n" + $rest.Text }
+            }
+        }
+        if (-not $messageData) { $messageData = Get-MessageData -Data $receivedText }
+        if (-not $messageData) { $messageData = [pscustomobject]@{ type = 'paste'; text = $receivedText } }
+    }
+
+    Invoke-ClientMessage -MessageData $messageData -ReceivedText $receivedText -Stream $stream `
+        -SessionKey $sessionKey -RemoteEndpoint $remoteEndpoint
+}
+
+# --- Connections without blocking (encrypted mode) ---
+# The server has one thread, which also runs the tray and the dialogs. So that a client
+# that connects and then sends nothing (or sends slowly) cannot hold everyone else for
+# the whole pre-auth deadline, connections are polled: each loop pass reads only the
+# bytes that have already arrived, and a connection moves on (handshake, then auth,
+# then its one message) only when a whole line is in. Only running a message's dialog
+# and action blocks, and that needs an authenticated client.
+$script:MaxOpenConnections = 8
+$script:connections = New-Object System.Collections.ArrayList
+
+function Add-PolledConnection {
+    param([System.Net.Sockets.TcpClient]$Client)
+
+    # A flood of connections pushes out the oldest; a real client finishes within milliseconds
+    while ($script:connections.Count -ge $script:MaxOpenConnections) {
+        $oldest = $script:connections[0]
+        Write-Host "Too many open connections - dropping $($oldest.Remote)" -ForegroundColor Yellow
+        Close-PolledConnection -Connection $oldest
+    }
+
+    $remote = $Client.Client.RemoteEndPoint.ToString()
+    if ($script:notifyIcon -and ((Get-Date) - $script:lastConnectionBalloon).TotalSeconds -ge 30) {
+        $script:lastConnectionBalloon = Get-Date
+        Show-TrayBalloon -Title "NetPaste" -Text "Connection from $remote"
+    }
+    Write-Host "[$(Get-Date -Format 'HH:mm:ss.fff')] Connection from $remote" -ForegroundColor Cyan
+
+    $stream = $Client.GetStream()
+    [void]$script:connections.Add(@{
+        Client = $Client
+        Stream = $stream
+        Reader = (New-ConnectionReader -Stream $stream)
+        Remote = $remote
+        Phase = 'handshake'
+        Deadline = (Get-Date).AddSeconds($script:PreAuthSeconds)
+        MaxBytes = $script:MaxPreAuthBytes
+        Scanned = 0
+        Session = $null
+        SessionKey = $null
+    })
+}
+
+function Close-PolledConnection {
+    param([hashtable]$Connection)
+    $script:connections.Remove($Connection)
+    try { $Connection.Client.Close() } catch { }
+}
+
+function Receive-Available {
+    # Moves the bytes that have already arrived into the reader without waiting.
+    # Returns 'line' when a whole line is buffered, 'close' when the client has closed
+    # its end, otherwise 'wait'. Throws when the buffered data passes the size cap.
+    param([hashtable]$Connection)
+
+    $reader = $Connection.Reader
+    $socket = $Connection.Client.Client
+    $buffer = New-Object byte[] 65536
+    $closed = $false
+    while ($true) {
+        $available = $socket.Available
+        if ($available -le 0) {
+            # Readable with nothing to read means the client closed (or reset) its end
+            if ($socket.Poll(0, [System.Net.Sockets.SelectMode]::SelectRead) -and $socket.Available -eq 0) { $closed = $true }
+            break
+        }
+        $count = $Connection.Stream.Read($buffer, 0, [Math]::Min($buffer.Length, $available))
+        if ($count -le 0) { $closed = $true; break }
+        $reader.Pending.Write($buffer, 0, $count)
+        if ($reader.Pending.Length -gt $Connection.MaxBytes) {
+            throw "Message from the client is larger than $([Math]::Round($Connection.MaxBytes / 1MB)) MB"
+        }
+    }
+
+    # Look for a newline only in the bytes not searched on an earlier pass
+    $length = [int]$reader.Pending.Length
+    if ($length -gt $Connection.Scanned) {
+        $newline = [Array]::IndexOf($reader.Pending.GetBuffer(), [byte]10, $Connection.Scanned, $length - $Connection.Scanned)
+        $Connection.Scanned = $length
+        if ($newline -ge 0) { return 'line' }
+    }
+    if ($closed) { return 'close' }
+    return 'wait'
+}
+
+function Step-PolledConnection {
+    # Advances one connection as far as the data it has sent allows.
+    # Returns $true when the connection is finished and should be closed.
+    param([hashtable]$Connection)
+
+    if ((Get-Date) -gt $Connection.Deadline) {
+        Write-Host "Timed out waiting for $($Connection.Remote) ($($Connection.Phase))" -ForegroundColor Gray
+        return $true
+    }
+    $state = Receive-Available -Connection $Connection
+    if ($state -eq 'wait') { return $false }
+    if ($state -eq 'close' -and $Connection.Phase -ne 'message') {
+        Write-Host "$($Connection.Remote) closed the connection during $($Connection.Phase)" -ForegroundColor Gray
+        return $true
+    }
+
+    # The data is already buffered, so this returns at once
+    $line = (Read-FramedMessage -Reader $Connection.Reader -MaxBytes $Connection.MaxBytes -Deadline $Connection.Deadline).Text
+    # What is left in the reader is new to the newline search
+    $Connection.Scanned = 0
+
+    switch ($Connection.Phase) {
+        'handshake' {
+            if (-not (Test-DHHandshakeMessage -Data $line)) {
+                Write-Host "Rejected message from $($Connection.Remote) without DH handshake and authentication" -ForegroundColor Red
+                return $true
+            }
+            $Connection.Session = Handle-DHHandshake -Stream $Connection.Stream -HandshakeData $line
+            if (-not $Connection.Session) {
+                # Before authentication anyone can cause this, so the console stays where it is
+                Write-Host "DH handshake failed" -ForegroundColor Red
+                return $true
+            }
+            $Connection.Phase = 'auth'
+        }
+        'auth' {
+            # A pairing request shows its dialog here, which blocks, as approvals do
+            $key = Handle-Authentication -Stream $Connection.Stream -Session $Connection.Session `
+                -RemoteEndpoint $Connection.Remote -Line $line
+            if (-not $key) {
+                Write-Host "No authenticated session - closing connection" -ForegroundColor Yellow
+                return $true
+            }
+            $Connection.SessionKey = $key
+            $Connection.Phase = 'message'
+            $Connection.Deadline = (Get-Date).AddSeconds($script:MessageSeconds)
+            $Connection.MaxBytes = $script:MaxMessageBytes
+        }
+        'message' {
+            $message = Open-AuthenticatedMessage -Payload $line -SessionKey $Connection.SessionKey
+            if ($message) {
+                # Out of the poll list first: dialogs block, and a restart exits from in here
+                $script:connections.Remove($Connection)
+                try {
+                    Invoke-ClientMessage -MessageData $message.Data -ReceivedText $message.Text -Stream $Connection.Stream `
+                        -SessionKey $Connection.SessionKey -RemoteEndpoint $Connection.Remote
+                }
+                finally { try { $Connection.Client.Close() } catch { } }
+            }
+            return $true
+        }
+    }
+
+    # The client may already have sent the next line (it was buffered with this one)
+    return (Step-PolledConnection -Connection $Connection)
+}
+
+function Update-PolledConnections {
+    # One pass over the open connections. Returns $true when any are still open.
+    foreach ($connection in @($script:connections)) {
+        if (-not $script:connections.Contains($connection)) { continue }
+        $done = $true
+        try { $done = Step-PolledConnection -Connection $connection }
+        catch { Write-Host "Connection error from $($connection.Remote): $($_.Exception.Message)" -ForegroundColor Red }
+        if ($done) { Close-PolledConnection -Connection $connection }
+    }
+    return ($script:connections.Count -gt 0)
 }
 
 # Check if this is the parent process (no -Child flag)
@@ -2228,8 +2940,8 @@ if (-not $NoTray) {
 ======================================
 NetPaste is running in system tray mode
 ======================================
-- Click the X button or press Alt+F4 to HIDE this window (not close)
-- Double-click the system tray icon to show/hide console
+- Closing this window (X button or Alt+F4) STOPS NetPaste
+- To hide it instead, double-click the system tray icon
 - Right-click the system tray icon for menu options
 - Use 'Exit NetPaste' in the tray menu to fully exit
 ======================================
@@ -2285,327 +2997,29 @@ try {
                 break
             }
             
-            # Check for pending connections without blocking
-            if ($listener.Pending()) {
-                $client = $listener.AcceptTcpClient()
-                $remoteEndpoint = $client.Client.RemoteEndPoint.ToString()
-                
-                # Show tray notification if enabled
-                if ($script:notifyIcon) {
-                    # Remove any existing balloon click handler to avoid duplicates
-                    $script:notifyIcon.remove_BalloonTipClicked($script:balloonClickHandler) 2>$null
-                    
-                    # Create new balloon click handler
-                    $script:balloonClickHandler = {
-                        # Show console window when balloon is clicked
-                        Show-ConsoleWindow
-                        # Close the balloon tip
-                        $script:notifyIcon.Visible = $false
-                        $script:notifyIcon.Visible = $true
-                    }.GetNewClosure()
-                    
-                    # Add the balloon click handler
-                    $script:notifyIcon.add_BalloonTipClicked($script:balloonClickHandler)
-                    
-                    # Show the balloon tip
-                    $script:notifyIcon.ShowBalloonTip(3000, "NetPaste", "Connection from $remoteEndpoint", [System.Windows.Forms.ToolTipIcon]::Info)
-                }
-
-                # Process the connection directly (simplified approach)
-                try {
-                    $stream = $client.GetStream()
-                    $stream.ReadTimeout = 2000  # 2 second timeout
-
-                    # Read data in chunks to capture partial data on timeout
-                    $buffer = New-Object byte[] 4096
-                    $allData = New-Object System.Collections.Generic.List[byte]
-                    $receivedText = ""
-                    $consecutiveTimeouts = 0
-                    $isDHHandshake = $false
-                    $sessionKey = $null
-
-                    Write-Host "[$(Get-Date -Format 'HH:mm:ss.fff')] Reading data from client $remoteEndpoint..." -ForegroundColor Cyan
-
-                    do {
-                        try {
-                            $bytesRead = $stream.Read($buffer, 0, $buffer.Length)
-                            if ($bytesRead -gt 0) {
-                                $consecutiveTimeouts = 0  # Reset timeout counter
-                                # Add to raw byte collection
-                                for ($i = 0; $i -lt $bytesRead; $i++) {
-                                    $allData.Add($buffer[$i])
-                                }
-                                # Convert to text
-                                $newText = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $bytesRead)
-                                $receivedText += $newText
-                                
-                                Write-Host "Received $bytesRead bytes, total length: $($receivedText.Length)" -ForegroundColor Gray
-                                
-                                # Check for DH handshake as soon as we have enough data
-                                if (-not $isDHHandshake -and $receivedText.Length -ge 20 -and (Test-DHHandshakeMessage -Data $receivedText)) {
-                                    Write-Host "Detected DH handshake message" -ForegroundColor Yellow
-                                    $isDHHandshake = $true
-                                    # Continue reading until we have the complete JSON message
-                                    if ($receivedText.EndsWith("`n") -or $receivedText.EndsWith("}")) {
-                                        Write-Host "Complete DH handshake received, processing..." -ForegroundColor Green
-                                        break
-                                    }
-                                }
-                            } elseif ($bytesRead -eq 0) {
-                                # Connection closed by client
-                                Write-Host "Client closed connection" -ForegroundColor Gray
-                                break
-                            }
-                        }
-                        catch [System.IO.IOException] {
-                            # Read timeout - increment counter and break after 2 consecutive timeouts
-                            $consecutiveTimeouts++
-                            Write-Host "Read timeout $consecutiveTimeouts/2" -ForegroundColor Gray
-                            if ($consecutiveTimeouts -ge 2) {
-                                break
-                            }
-                        }
-                    } while ($bytesRead -gt 0)
-
-                    if ($receivedText.Length -gt 0) {
-                        Write-Host "Processing received data (length: $($receivedText.Length))" -ForegroundColor Cyan
-                        Write-Host "Data preview: $($receivedText.Substring(0, [Math]::Min(100, $receivedText.Length)))" -ForegroundColor Gray
-                        
-                        # Check if this is a DH handshake request
-                        $isHandshake = Test-DHHandshakeMessage -Data $receivedText
-                        Write-Host "DH Handshake test result: $isHandshake" -ForegroundColor Gray
-                        if ($isDHHandshake -or $isHandshake) {
-                            Write-Host "Processing DH handshake..." -ForegroundColor Yellow
-                            $session = Handle-DHHandshake -Stream $stream -HandshakeData $receivedText
-                            if ($session) {
-                                Write-Host "DH handshake successful" -ForegroundColor Green
-                                
-                                # Authenticate with the paired secret (or handle a pairing request)
-                                $sessionKey = Handle-Authentication -Stream $stream -Session $session -RemoteEndpoint $remoteEndpoint
-                                if (-not $sessionKey) {
-                                    Write-Host "No authenticated session - closing connection" -ForegroundColor Yellow
-                                    $client.Close()
-                                    continue
-                                }
-                                
-                                Write-Host "Authentication successful, waiting for encrypted data..." -ForegroundColor Green
-                                
-                                # Read the actual encrypted data after handshake
-                                $buffer = New-Object byte[] 4096
-                                $allData = New-Object System.Collections.Generic.List[byte]
-                                $receivedText = ""
-                                $consecutiveTimeouts = 0
-
-                                do {
-                                    try {
-                                        $bytesRead = $stream.Read($buffer, 0, $buffer.Length)
-                                        if ($bytesRead -gt 0) {
-                                            $consecutiveTimeouts = 0
-                                            for ($i = 0; $i -lt $bytesRead; $i++) {
-                                                $allData.Add($buffer[$i])
-                                            }
-                                            $receivedText += [System.Text.Encoding]::UTF8.GetString($buffer, 0, $bytesRead)
-                                            Write-Host "Received $bytesRead encrypted bytes" -ForegroundColor Gray
-                                        } elseif ($bytesRead -eq 0) {
-                                            Write-Host "No more encrypted data from client" -ForegroundColor Gray
-                                            break
-                                        }
-                                    }
-                                    catch [System.IO.IOException] {
-                                        $consecutiveTimeouts++
-                                        Write-Host "Timeout waiting for encrypted data $consecutiveTimeouts/2" -ForegroundColor Gray
-                                        if ($consecutiveTimeouts -ge 2) {
-                                            break
-                                        }
-                                    }
-                                } while ($bytesRead -gt 0)
-                                
-                                # Decrypt with DH-derived key
-                                if ($receivedText.Length -gt 0 -and (Test-EncryptedMessage -Data $receivedText)) {
-                                    Write-Host "Received encrypted payload: '$($receivedText.Substring(0, [Math]::Min(100, $receivedText.Length)))$(if ($receivedText.Length -gt 100) { '...' } else { '' })'" -ForegroundColor Cyan
-                                    Write-Host "Decrypting data with session key..." -ForegroundColor Yellow
-                                    $decryptedText = Decrypt-DHData -EncryptedData $receivedText -KeyBytes $sessionKey
-                                    if ($decryptedText) {
-                                        Write-Host "Successfully decrypted data: '$($decryptedText.Substring(0, [Math]::Min(100, $decryptedText.Length)))$(if ($decryptedText.Length -gt 100) { '...' } else { '' })'" -ForegroundColor Green
-                                        $receivedText = $decryptedText
-                                    } else {
-                                        Write-Host "Failed to decrypt data" -ForegroundColor Red
-                                        # Show console on decryption errors
-                                        if (-not $script:consoleVisible) {
-                                            Show-ConsoleWindow
-                                        }
-                                        continue
-                                    }
-                                } elseif ($receivedText.Length -gt 0) {
-                                    Write-Host "Rejected unencrypted data after authentication" -ForegroundColor Red
-                                    $client.Close()
-                                    continue
-                                } else {
-                                    # No data after handshake, skip processing
-                                    Write-Host "No data received after DH handshake" -ForegroundColor Yellow
-                                    continue
-                                }
-                            } else {
-                                Write-Host "DH handshake failed" -ForegroundColor Red
-                                # Show console on DH handshake errors
-                                if (-not $script:consoleVisible) {
-                                    Show-ConsoleWindow
-                                }
-                                continue
-                            }
-                            
-                            # Now process the decrypted data (fall through to checks below)
-                        }
-                        # Without a handshake there is no authentication: only allowed with -NoEncrypt
-                        elseif (-not $NoEncrypt -or (Test-EncryptedMessage -Data $receivedText)) {
-                            Write-Host "Rejected message from $remoteEndpoint without DH handshake and authentication" -ForegroundColor Red
-                            $client.Close()
-                            continue
-                        }
-                        else {
-                            Write-Host "Processing unauthenticated message (-NoEncrypt)" -ForegroundColor Yellow
-                        }
-                        
-                        # Process the actual message content (after any decryption)
-                        # Parse message as JSON or treat as legacy paste
-                        $messageData = Get-MessageData -Data $receivedText
-                        $messageType = $messageData.type
-                        
-                        Write-Host "Processing message type: $messageType" -ForegroundColor Cyan
-                        
-                        switch ($messageType) {
-                            "restart" {
-                                Write-Host "Restart request received" -ForegroundColor Yellow
-                                exit 42  # Special exit code to signal restart
-                            }
-                            "get_text" {
-                                Write-Host "Text input request received" -ForegroundColor Yellow
-                                $prompt = if ($messageData.prompt) { $messageData.prompt } else { "Enter text:" }
-                                $result = Show-TextInputDialog -Prompt $prompt -RemoteEndpoint $remoteEndpoint
-
-                                # Send response back to client
-                                if ($result.success) {
-                                    $response = @{
-                                        type = "text_response"
-                                        status = "success"
-                                        text = $result.text
-                                    } | ConvertTo-Json -Compress
-                                } elseif ($result.cancelled) {
-                                    $response = @{
-                                        type = "text_response"
-                                        status = "cancelled"
-                                    } | ConvertTo-Json -Compress
-                                } else {
-                                    $response = @{
-                                        type = "text_response"
-                                        status = "error"
-                                        message = if ($result.error) { $result.error } else { "Unknown error" }
-                                    } | ConvertTo-Json -Compress
-                                }
-
-                                # Encrypt and send response
-                                $encryptedResponse = Encrypt-DHData -Data $response -KeyBytes $sessionKey
-                                $responseBytes = [System.Text.Encoding]::UTF8.GetBytes($encryptedResponse + "`n")
-                                $stream.Write($responseBytes, 0, $responseBytes.Length)
-                                $stream.Flush()
-                                Write-Host "Sent text response to client" -ForegroundColor Green
-                            }
-                            "get_file" {
-                                Write-Host "File request received" -ForegroundColor Yellow
-                                $result = Show-FilePickerDialog -RemoteEndpoint $remoteEndpoint
-
-                                # Send response back to client
-                                if ($result.success) {
-                                    Write-Host "Sending file: $($result.filename) ($([Math]::Round($result.content.Length / 1024, 2)) KB)" -ForegroundColor Green
-                                    $response = @{
-                                        type = "file_response"
-                                        status = "success"
-                                        filename = $result.filename
-                                        content = $result.content
-                                    } | ConvertTo-Json -Compress
-                                } elseif ($result.cancelled) {
-                                    $response = @{
-                                        type = "file_response"
-                                        status = "cancelled"
-                                    } | ConvertTo-Json -Compress
-                                } else {
-                                    $response = @{
-                                        type = "file_response"
-                                        status = "error"
-                                        message = if ($result.error) { $result.error } else { "Unknown error" }
-                                    } | ConvertTo-Json -Compress
-                                }
-
-                                # Encrypt and send response
-                                $encryptedResponse = Encrypt-DHData -Data $response -KeyBytes $sessionKey
-                                $responseBytes = [System.Text.Encoding]::UTF8.GetBytes($encryptedResponse + "`n")
-                                $stream.Write($responseBytes, 0, $responseBytes.Length)
-                                $stream.Flush()
-                                Write-Host "Sent file response to client" -ForegroundColor Green
-                            }
-                            "explorer" {
-                                $windowsPath = Get-ClientWindowsPath -MessageData $messageData -RemoteEndpoint $remoteEndpoint -Directory
-                                if ($windowsPath -and (Show-FileExplorerDialog -Path $windowsPath -RemoteEndpoint $remoteEndpoint)) {
-                                    Open-FileExplorer -WindowsPath $windowsPath | Out-Null
-                                }
-                            }
-                            "open_file" {
-                                $windowsPath = Get-ClientWindowsPath -MessageData $messageData -RemoteEndpoint $remoteEndpoint
-                                if ($windowsPath -and (Show-FileOpenDialog -Path $windowsPath -RemoteEndpoint $remoteEndpoint)) {
-                                    Open-File -WindowsPath $windowsPath | Out-Null
-                                }
-                            }
-                            "open_url" {
-                                if (Show-UrlOpenDialog -Url $messageData.url -RemoteEndpoint $remoteEndpoint) {
-                                    Open-Url -Url $messageData.url | Out-Null
-                                }
-                            }
-                            "vscode" {
-                                $windowsPath = Get-ClientWindowsPath -MessageData $messageData -RemoteEndpoint $remoteEndpoint
-                                if ($windowsPath -and (Show-VSCodeDialog -Path $windowsPath -RemoteEndpoint $remoteEndpoint)) {
-                                    Open-InVSCode -Path $windowsPath | Out-Null
-                                }
-                            }
-                            "notification" {
-                                Write-Host "Notification received - Message: '$($messageData.message)'" -ForegroundColor Yellow
-                                Write-Host "Full messageData: $($messageData | ConvertTo-Json -Compress)" -ForegroundColor Yellow
-                                $notificationMessage = if ($messageData.message) { $messageData.message } else { "No message content" }
-                                Show-Notification -Message $notificationMessage -RemoteEndpoint $remoteEndpoint | Out-Null
-                            }
-                            "paste" {
-                                $textToClipboard = if ($messageData.text) { $messageData.text } else { $receivedText }
-                                # Formatted text comes with HTML and RTF copies (client --format)
-                                $pasteHtml = if ($messageData.html -is [string]) { $messageData.html } else { $null }
-                                $pasteRtf = if ($messageData.rtf -is [string]) { $messageData.rtf } else { $null }
-                                if (Show-PasteDialog -Data $textToClipboard -RemoteEndpoint $remoteEndpoint -Html $pasteHtml -Rtf $pasteRtf) {
-                                    # The copies the user left ticked
-                                    $formats = $script:pasteFormats
-                                    # (edited copies when the user changed the formatted text)
-                                    Set-ClipboardText `
-                                        -Text $(if ($formats -contains 'text') { $script:editedText } else { $null }) `
-                                        -Html $(if ($formats -contains 'html') { $script:editedHtml } else { $null }) `
-                                        -Rtf $(if ($formats -contains 'rtf') { $script:editedRtf } else { $null })
-                                }
-                            }
-                            default {
-                                # Legacy format or unknown - treat as paste
-                                if (Show-PasteDialog -Data $receivedText -RemoteEndpoint $remoteEndpoint) {
-                                    # Use the edited text from the dialog
-                                    Set-ClipboardText -Text $script:editedText
-                                }
-                            }
-                        }
-                    } else {
+            if ($NoEncrypt) {
+                # Legacy plain-text mode: one connection at a time, read with blocking calls
+                if ($listener.Pending()) {
+                    $client = $listener.AcceptTcpClient()
+                    try {
+                        Invoke-Connection -Client $client
                     }
-                    
-                    $client.Close()
+                    catch {
+                        Write-Host "Connection error: $($_.Exception.Message)" -ForegroundColor Red
+                    }
+                    finally {
+                        # Every path closes the connection, including errors and restart
+                        $client.Close()
+                    }
+                } else {
+                    Start-Sleep -Milliseconds 100
                 }
-                catch {
-                    if ($client) { $client.Close() }
-                }
-            } else {
-                # No pending connections - sleep briefly and continue
-                Start-Sleep -Milliseconds 100
+            }
+            else {
+                # Take every waiting connection, then move each one on without blocking
+                while ($listener.Pending()) { Add-PolledConnection -Client $listener.AcceptTcpClient() }
+                $busy = Update-PolledConnections
+                Start-Sleep -Milliseconds $(if ($busy) { 10 } else { 100 })
             }
         }
         catch [System.Net.Sockets.SocketException] {

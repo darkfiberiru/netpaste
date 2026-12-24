@@ -58,7 +58,7 @@ npf() {
 # Usage: npd [directory]
 npd() {
     local dir="${1:-.}"  # Use provided directory or current directory
-    python3 ~/bin/netpaste.py -e "$dir"
+    python3 ~/bin/netpaste.py --explorer="$dir"
 }
 
 # npt - Send text directly to NetPaste
@@ -69,7 +69,7 @@ npt() {
         echo "Send text directly to NetPaste clipboard"
         return 1
     fi
-    python3 ~/bin/netpaste.py -t "$*"
+    python3 ~/bin/netpaste.py --text="$*"
 }
 
 # npr - Restart NetPaste server
@@ -79,7 +79,7 @@ npr() {
 }
 
 # nppair - Pair this client with the NetPaste server (once per server)
-# Usage: nppair
+# Usage: nppair -i <desktop address>   (or set NETPASTE_IP)
 # Shows a 6-digit code; approve on both ends only if it matches the server's dialog
 nppair() {
     python3 ~/bin/netpaste.py --pair "$@"
@@ -89,7 +89,7 @@ nppair() {
 # Usage: npls [directory]
 npls() {
     local dir="${1:-.}"
-    ls -la "$dir" | python3 ~/bin/netpaste.py -s
+    ls -la -- "$dir" | python3 ~/bin/netpaste.py -s
 }
 
 # npgit - Send git status/diff to NetPaste
@@ -134,7 +134,7 @@ npo() {
         return 1
     fi
     
-    python3 ~/bin/netpaste.py -o "$file"
+    python3 ~/bin/netpaste.py --open="$file"
 }
 
 # npurl - Open URL in default Windows browser
@@ -146,7 +146,7 @@ npurl() {
         return 1
     fi
     
-    python3 ~/bin/netpaste.py -u "$1"
+    python3 ~/bin/netpaste.py --url="$1"
 }
 
 # npnotify - Send notification to Windows
@@ -158,7 +158,7 @@ npnotify() {
         return 1
     fi
     
-    python3 ~/bin/netpaste.py -n "$*"
+    python3 ~/bin/netpaste.py --notify="$*"
 }
 ```
 
@@ -203,7 +203,7 @@ npt "Quick message to clipboard"
 npr
 
 # Pair with the server (first use, or after clearing pairings)
-nppair
+nppair -i 192.168.1.50
 
 # Send directory listings
 npls                     # Current directory
@@ -241,16 +241,16 @@ np() { if [ -t 0 ]; then echo "Error: np requires piped input"; echo "Usage: ech
 npf() { if [ $# -eq 0 ]; then echo "Usage: npf <filename> [plain|markdown|slack|html]"; echo "Send file contents to NetPaste clipboard; a format other than plain also sends HTML and RTF copies"; return 1; fi; local file="$1"; local format="${2:-plain}"; if [ ! -f "$file" ]; then echo "Error: File '$file' not found"; return 1; fi; python3 ~/bin/netpaste.py -s --format="$format" < "$file"; }
 
 # npd - Send current directory to NetPaste file explorer
-npd() { local dir="${1:-.}"; python3 ~/bin/netpaste.py -e "$dir"; }
+npd() { local dir="${1:-.}"; python3 ~/bin/netpaste.py --explorer="$dir"; }
 
 # npt - Send text directly to NetPaste
-npt() { if [ $# -eq 0 ]; then echo "Usage: npt <text>"; echo "Send text directly to NetPaste clipboard"; return 1; fi; python3 ~/bin/netpaste.py -t "$*"; }
+npt() { if [ $# -eq 0 ]; then echo "Usage: npt <text>"; echo "Send text directly to NetPaste clipboard"; return 1; fi; python3 ~/bin/netpaste.py --text="$*"; }
 
 # npr - Restart NetPaste server
 npr() { python3 ~/bin/netpaste.py -r; }
 
 # npls - Send ls output to NetPaste
-npls() { local dir="${1:-.}"; ls -la "$dir" | python3 ~/bin/netpaste.py -s; }
+npls() { local dir="${1:-.}"; ls -la -- "$dir" | python3 ~/bin/netpaste.py -s; }
 
 # npgit - Send git status/diff to NetPaste
 npgit() { local cmd="${1:-status}"; case "$cmd" in status|st) git status | python3 ~/bin/netpaste.py -s ;; diff|d) git diff | python3 ~/bin/netpaste.py -s ;; log|l) git log --oneline -10 | python3 ~/bin/netpaste.py -s ;; *) echo "Usage: npgit [status|diff|log]"; return 1 ;; esac; }
@@ -259,11 +259,11 @@ npgit() { local cmd="${1:-status}"; case "$cmd" in status|st) git status | pytho
 nppath() { pwd | python3 ~/bin/netpaste.py -s; }
 
 # npo - Open file with default Windows application
-npo() { if [ $# -eq 0 ]; then echo "Usage: npo <filename>"; echo "Open file with default Windows application"; return 1; fi; local file="$1"; if [ ! -f "$file" ]; then echo "Error: File '$file' not found"; return 1; fi; python3 ~/bin/netpaste.py -o "$file"; }
+npo() { if [ $# -eq 0 ]; then echo "Usage: npo <filename>"; echo "Open file with default Windows application"; return 1; fi; local file="$1"; if [ ! -f "$file" ]; then echo "Error: File '$file' not found"; return 1; fi; python3 ~/bin/netpaste.py --open="$file"; }
 
 # npurl - Open URL in default Windows browser
-npurl() { if [ $# -eq 0 ]; then echo "Usage: npurl <url>"; echo "Open URL in default Windows browser"; return 1; fi; python3 ~/bin/netpaste.py -u "$1"; }
+npurl() { if [ $# -eq 0 ]; then echo "Usage: npurl <url>"; echo "Open URL in default Windows browser"; return 1; fi; python3 ~/bin/netpaste.py --url="$1"; }
 
 # npnotify - Send notification to Windows
-npnotify() { if [ $# -eq 0 ]; then echo "Usage: npnotify <message>"; echo "Send notification message to Windows"; return 1; fi; python3 ~/bin/netpaste.py -n "$*"; }
+npnotify() { if [ $# -eq 0 ]; then echo "Usage: npnotify <message>"; echo "Send notification message to Windows"; return 1; fi; python3 ~/bin/netpaste.py --notify="$*"; }
 ```

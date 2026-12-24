@@ -33,7 +33,7 @@ git clone https://github.com/mobile-shell/mosh && cd mosh
 ```
 Only mosh-server on the remote box needs the flag; the mosh client on Windows is unchanged. To install without root, configure with `--prefix=$HOME/.local` and connect with `mosh --server=~/.local/bin/mosh-server …` (or make sure `~/.local/bin` is on the PATH for non-interactive SSH). Without any of this, set `NETPASTE_IP`.
 
-The desktop's address can also change without a new mosh connection (a new DHCP lease, a VPN), so the client gathers candidates from every source it has: the mosh journal lines, the Zellij web server's log and attached browsers, your current SSH logins from `who` (on systemd-logind systems these include the SSHFS mount's session, which reconnects after a move), and the address that answered last (`~/.config/netpaste/last_server.json`). It tries them newest first and moves on when one does not answer.
+The desktop's address can also change without a new mosh connection (a new DHCP lease, a VPN), so the client gathers candidates from every source it has: the mosh journal lines, the Zellij web server's log and attached browsers, your current SSH logins from `who` (on systemd-logind systems these include the SSHFS mount's session, which reconnects after a move), and the address that answered last (`~/.config/netpaste/last_server.json`). It tries them newest first and moves on when one does not answer, or answers but does not complete the handshake as the server this client is paired with within 5 seconds. Nothing but the handshake is sent before that, so no message is ever sent twice. Addresses must be ordinary unicast addresses other than this machine's own, journal lines count only from your own `mosh-server` / `zellij-web` processes, and Zellij logs are read only if no one else can write them. Pairing never uses this detection: it needs an explicit address.
 
 **The journal must be persistent.** mosh-server runs as you, so its log lines go to your own per-user journal, which you can read without `sudo` or extra groups. journald keeps per-user journals only with persistent storage. With the volatile (`/run`) journal, everything lands in the system journal, which a normal user can't read, so detection silently finds nothing. Enable persistent storage once with a drop-in:
 
@@ -331,7 +331,7 @@ The client and the MCP server respect these environment variables:
 
 ### Pairing (once per client and server)
 ```bash
-nppair                         # or: python3 client/netpaste.py --pair
+nppair -i <desktop address>   # or: python3 client/netpaste.py --pair -i <address>; NETPASTE_IP also works
 ```
 The client and a dialog on the Windows server both show a 6-digit code.
 Approve on both ends only if the codes match. Each side then stores a secret

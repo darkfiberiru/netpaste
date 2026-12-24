@@ -44,9 +44,13 @@ Protocol v2 is implemented in `client/netpaste.py` and
    decrypted with an authenticated session key. Plaintext messages are refused
    unless the server runs with `-NoEncrypt`.
 
-Only an explicit `--pair` from a terminal starts pairing. Normal sends, the
-MCP tools, `get_text` and `get_file` refuse to run against a server they are
-not paired with, so a forged "not paired" reply cannot trigger pairing.
+Only an explicit `--pair` from a terminal, with an explicit address (`-i` or
+`NETPASTE_IP`), starts pairing; it never uses address auto-detection, which a
+host on the network can influence. Normal sends, the MCP tools, `get_text` and
+`get_file` refuse to run against a server they are not paired with, so a forged
+"not paired" reply cannot trigger pairing. With auto-detection, a host that
+answers but cannot complete the authenticated handshake is skipped for the next
+candidate; it sees only the handshake (the client id and an ephemeral DH key).
 
 ## Fixed in v2
 
@@ -91,7 +95,17 @@ the pairing secret counts as local.
 
 **3. Listener binds all interfaces** (`IPAddress::Any`). With v2 an
 unauthenticated peer can no longer run commands, but it can still open
-connections and trigger a pairing dialog.
+connections and trigger a pairing dialog. The server is single-threaded, but in
+encrypted mode it polls connections instead of blocking on them, so a peer
+that connects and stays silent (or trickles bytes) does not delay other
+clients. Each connection gets 15 s and 1 MB to finish the handshake and
+authentication, and at most 8 are open at once (a flood pushes out the
+oldest). A flood can still cost CPU (one DH computation per handshake) and
+can crowd out a real client while it lasts. Any open dialog still holds the
+server, and that includes a pairing dialog, which any peer can open with a
+valid pairing handshake. Pairing dialogs are not rate-limited. Connections
+waiting while a dialog is open keep their 15 s clock and are dropped if it runs
+out. `-NoEncrypt` keeps the old blocking reads.
 *Fix:* bind to the interface the client connects through.
 
 **4. Secret storage at rest.**
