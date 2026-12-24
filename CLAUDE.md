@@ -12,7 +12,7 @@ NetPaste is a network clipboard and system integration tool that bridges remote 
 - **Server Implementations**: Platform-specific servers for Windows (PowerShell), macOS (Swift), and Linux (Python)
 - **Python Client**: Dual-purpose tool serving as both CLI and MCP server for Claude Code integration
 - **Security Layer**: Diffie-Hellman key exchange with AES-256 encryption and shared secret authentication
-- **Network Discovery**: Automatic IP detection via mosh/syslog for seamless transitions between network connections. Requires mosh-server built with the standard `--enable-syslog` configure option (off by default upstream; Debian's package doesn't enable it), which logs `user X connected from host: IP` for `get_windows_ip()` to find via `journalctl`
+- **Network Discovery**: Automatic IP detection for seamless transitions between network connections. `candidate_addresses()` in the client merges every source, newest first: mosh journal lines (`user X connected from host: IP`, needs mosh-server built with the standard `--enable-syslog` configure option, off by default upstream and in Debian's package), the Zellij web server's QUIC log and attached browsers, the user's current SSH logins from `who`, and the server that answered last (`~/.config/netpaste/last_server.json`). `connect_to_server()` tries them in turn, moving on when one does not answer
 
 ### Key Files
 - `client/netpaste.py` - Main Python client with CLI and MCP server functionality
@@ -122,7 +122,7 @@ Path translation logic:
 
 ## Environment Variables
 
-- `NETPASTE_IP` - Target server IP (auto-detected on Linux if not set, from mosh-server's `user X connected from host: IP` journal line; needs mosh built with `--enable-syslog`, which Debian's package omits)
+- `NETPASTE_IP` - Target server IP, honored by the CLI (`-i` default) and the MCP server. If unset, the candidate addresses above are tried newest first
 - `NETPASTE_PORT` - Target server port (default: 9999)
 Pairing storage (protocol v2):
 - Linux client: `~/.config/netpaste/pairings.json` (client_id + one secret per server_id)

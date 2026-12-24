@@ -31,9 +31,16 @@ except ImportError:
     ENCRYPTION_AVAILABLE = False
 
 DEFAULT_PORT = 9999
+# Per-address connect timeout, and how many candidate addresses connect_to_server()
+# tries: a dead address should cost little, and the whole attempt stay bounded, before
+# the user is told that nothing answered
+CONNECT_TIMEOUT = 3
+MAX_CANDIDATES = 5
 # Pairing storage: this client's id plus one secret per paired server, keyed by server_id.
 # Format: {"client_id": "...", "servers": {"<server_id>": {"secret": hex, "paired": iso, "ip": "..."}}}
 PAIRINGS_FILE_PATH = Path.home() / '.config' / 'netpaste' / 'pairings.json'
+# The server address that answered last; see remember_server()
+LAST_SERVER_FILE_PATH = Path.home() / '.config' / 'netpaste' / 'last_server.json'
 # Pre-v2 single shared secret; no longer used, removed by --clear-secret
 LEGACY_SECRET_FILE_PATH = Path.home() / '.config' / 'netpaste' / 'secret.key'
 PROTOCOL_VERSION = 2
@@ -327,11 +334,6 @@ def open_session(sock):
 
 def pair_with_server(ip=None, port=DEFAULT_PORT):
     """Pair with a server after both ends confirm a short code derived from the DH exchange"""
-    if ip is None:
-        ip = get_windows_ip()
-        if ip is None:
-            print("Could not determine Windows IP. Please specify with -i/--ip", file=sys.stderr)
-            return False
     if not ENCRYPTION_AVAILABLE:
         print("Error: cryptography library not available. Install with: pip install cryptography", file=sys.stderr)
         return False
@@ -345,10 +347,9 @@ def pair_with_server(ip=None, port=DEFAULT_PORT):
     
     pairings = load_pairings()
     try:
-        with tty_in, tty, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock, ip = connect_to_server(ip, port)
+        with tty_in, tty, sock:
             sock.settimeout(10)
-            print(f"Connecting to {ip}:{port}...", file=sys.stderr)
-            sock.connect((ip, port))
             
             handshake = perform_dh_exchange(sock, pairings['client_id'], pair=True)
             code = pairing_code(handshake['transcript'])
@@ -529,33 +530,146 @@ def browser_connections():
         found.append((now, address))
     return found
 
-def get_windows_ip():
-    """The desktop's address: a browser attached to the Zellij web server now,
-    else the one that connected last, over mosh (journal) or the Zellij app
-    over QUIC (the Zellij web server's log)."""
+# A `who` line: user, a line/tty column that may be missing, login time, (host)
+#   nwolff   sshd         2026-12-21 11:47 (10.200.33.106)
+WHO_LINE = re.compile(r'^(\S+)\s.*?(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\s+\((\d+\.\d+\.\d+\.\d+)\)\s*$')
+
+def login_connections(username):
+    """(login time, address) of each of the user's current login sessions, from
+    `who`. Where who reads systemd-logind (Debian 13 and later) that includes
+    SSH sessions without a terminal, such as the desktop's SSHFS mount, which
+    reconnects when the desktop changes address even when nothing reconnects
+    over mosh or Zellij; with utmp only terminal sessions are listed. Other
+    users' sessions are skipped. The hosts are candidates, not necessarily the
+    desktop (another box of yours may be logged in too): connect_to_server
+    tries them in turn."""
+    try:
+        out = subprocess.run(['who'], capture_output=True, text=True).stdout
+    except OSError:
+        return []
+    own = own_addresses()
+    found = []
+    for line in out.splitlines():
+        match = WHO_LINE.match(line)
+        if not match or match.group(1) != username:
+            continue
+        address = match.group(3)
+        if address.startswith('127.') or address in own:
+            continue
+        try:
+            when = time.mktime(time.strptime(match.group(2), '%Y-%m-%d %H:%M'))
+        except ValueError:
+            continue
+        found.append((when, address))
+    return found
+
+def last_server_connection():
+    """(time, address) of the server that answered last, as remember_server()
+    recorded it. Without it, after the desktop moves, the stale newest log
+    line would be tried first on every call until something reconnected over
+    mosh or Zellij."""
+    try:
+        with open(LAST_SERVER_FILE_PATH) as f:
+            record = json.load(f)
+        return [(float(record['when']), str(record['ip']))]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+def remember_server(ip):
+    """Record the address that just answered, for last_server_connection()"""
+    try:
+        LAST_SERVER_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = LAST_SERVER_FILE_PATH.with_suffix('.tmp')
+        tmp_path.write_text(json.dumps({'ip': ip, 'when': time.time()}))
+        os.replace(tmp_path, LAST_SERVER_FILE_PATH)
+    except OSError as e:
+        log(f"Could not record the server address: {e}")
+
+_connections_cache = (0.0, [])
+
+def all_connections():
+    """(time, address) of every connection the desktop may have made here:
+    mosh (journal), the Zellij app over QUIC and browsers on the Zellij web
+    server, the user's current SSH logins, and the server that answered last.
+    Cached for two seconds, so a tool call that checks for candidates and then
+    connects looks everything up once."""
+    global _connections_cache
+    cached_at, found = _connections_cache
+    now = time.time()
+    if now - cached_at < 2:
+        return found
     username = os.environ.get('USER', 'unknown')
-    found = journal_connections(username) + quic_connections() + browser_connections()
+    found = (journal_connections(username) + quic_connections() + browser_connections()
+             + login_connections(username) + last_server_connection())
+    _connections_cache = (now, found)
+    return found
+
+def candidate_addresses():
+    """The desktop's possible addresses, newest connection first, each once"""
+    own = own_addresses()
+    newest = {}
+    for when, address in all_connections():
+        if address.startswith('127.') or address in own:
+            continue
+        if when > newest.get(address, float('-inf')):
+            newest[address] = when
+    return [address for address, when in sorted(newest.items(), key=lambda item: -item[1])]
+
+def get_windows_ip():
+    """The desktop's address: the newest of all_connections(). The desktop can
+    move networks without a new connection showing up here, so callers that
+    connect should use connect_to_server(), which tries candidate_addresses()
+    in turn."""
+    found = all_connections()
     if not found:
-        log(f"No mosh or Zellij connections found for user {username}")
+        log(f"No mosh, Zellij or SSH connections found for user {os.environ.get('USER', 'unknown')}")
         return None
     when, ip = max(found)
     log(f"Most recent connection from {ip} at {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(when))}")
     return ip
 
+def connect_to_server(ip, port, report=None):
+    """A connected socket and the address it reached. With ip None the
+    candidate addresses are tried newest first, moving on when one cannot be
+    reached (no route, refused, timeout): the desktop may have moved networks
+    since it last connected here. Only the connect step falls over; after it,
+    a failure belongs to that server, so a failed handshake never retargets.
+    Raises NetPasteError when no address is known or none answers."""
+    report = report or (lambda message: print(message, file=sys.stderr))
+    if ip is not None:
+        candidates = [ip]
+    else:
+        candidates = candidate_addresses()[:MAX_CANDIDATES]
+        if not candidates:
+            raise NetPasteError("Could not determine the desktop's address: no mosh, Zellij or SSH "
+                                "login found. Set NETPASTE_IP or use -i/--ip")
+    failures = []
+    for index, address in enumerate(candidates):
+        report(f"Connecting to {address}:{port}...")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(CONNECT_TIMEOUT)
+        try:
+            sock.connect((address, port))
+            return sock, address
+        except OSError as e:
+            sock.close()
+            reason = 'timed out' if isinstance(e, socket.timeout) else (e.strerror or str(e))
+            failures.append(f"{address}:{port} ({reason})")
+            if index + 1 < len(candidates):
+                print(f"{address}:{port} unreachable: {reason}; trying {candidates[index + 1]}", file=sys.stderr)
+    raise NetPasteError("No NetPaste server answered at " + ", ".join(failures) + ". Is NetPaste.ps1 running?")
+
 def send_to_netpaste(data, ip=None, port=DEFAULT_PORT):
     """Send data to NetPaste.ps1 via TCP"""
-    if ip is None:
-        ip = get_windows_ip()
-        if ip is None:
-            print("Could not determine Windows IP. Please specify with -i/--ip", file=sys.stderr)
-            return False
+    try:
+        sock, ip = connect_to_server(ip, port)
+    except NetPasteError as e:
+        print(e, file=sys.stderr)
+        return False
 
     try:
-        print(f"Connecting to {ip}:{port}...", file=sys.stderr)
-
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        with sock:
             sock.settimeout(10)  # 10 second timeout
-            sock.connect((ip, port))
 
             # Always use Diffie-Hellman key exchange if available
             if ENCRYPTION_AVAILABLE:
@@ -585,6 +699,7 @@ def send_to_netpaste(data, ip=None, port=DEFAULT_PORT):
             time.sleep(0.5)
 
         print(f"Data sent successfully to {ip}:{port}", file=sys.stderr)
+        remember_server(ip)
         return True
 
     except socket.timeout:
@@ -599,18 +714,14 @@ def send_to_netpaste(data, ip=None, port=DEFAULT_PORT):
 
 def send_to_netpaste_with_response(data, ip=None, port=DEFAULT_PORT, timeout=60):
     """Send data to NetPaste.ps1 and wait for a response"""
-    if ip is None:
-        ip = get_windows_ip()
-        if ip is None:
-            print("Could not determine Windows IP. Please specify with -i/--ip", file=sys.stderr)
-            return None
+    try:
+        sock, ip = connect_to_server(ip, port, report=log)
+    except NetPasteError as e:
+        print(e, file=sys.stderr)
+        return None
 
     try:
-        log(f"Connecting to {ip}:{port}...")
-
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(timeout)  # Longer timeout for user interaction
-        sock.connect((ip, port))
 
         # Always use Diffie-Hellman key exchange if available
         if not ENCRYPTION_AVAILABLE:
@@ -663,6 +774,7 @@ def send_to_netpaste_with_response(data, ip=None, port=DEFAULT_PORT, timeout=60)
             decrypted_response = decrypt_data(response_str, key)
             response_json = json.loads(decrypted_response)
             log(f"Received response: {response_json.get('type', 'unknown')}")
+            remember_server(ip)
             return response_json
         else:
             print("Invalid response format from server", file=sys.stderr)
@@ -894,21 +1006,20 @@ def run_mcp_server():
         )
     )
     
-    # Get IP from environment or try to auto-detect
-    # NETPASTE_IP fixes the address; otherwise it is looked up for every call,
-    # as the shell commands do: the desktop's address can change while this
-    # server runs (it used to be looked up once, at start)
+    # NETPASTE_IP fixes the address. Otherwise each call passes None and
+    # connect_to_server() tries the candidate addresses newest first, as the
+    # shell commands do: the desktop's address can change while this server runs
     def current_ip():
-        return os.environ.get('NETPASTE_IP') or get_windows_ip()
-    default_ip = current_ip()
+        return os.environ.get('NETPASTE_IP')
+    default_ip = current_ip() or get_windows_ip()
     default_port = int(os.environ.get('NETPASTE_PORT', DEFAULT_PORT))
     
     @mcp.tool()
     def send_to_clipboard(text: str) -> str:
         """Send text to Windows clipboard via NetPaste"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
         
         if paste_text(text, target_ip, default_port):
             return f"Successfully sent {len(text)} characters to clipboard"
@@ -918,8 +1029,8 @@ def run_mcp_server():
     def send_file_to_clipboard(file_path: str) -> str:
         """Send file contents to Windows clipboard"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
         
         try:
             with open(file_path, 'r') as f:
@@ -936,8 +1047,8 @@ def run_mcp_server():
     def open_explorer(path: str = ".") -> str:
         """Open Windows File Explorer at specified path"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
         
         # Resolve path
         resolved_path = os.path.abspath(path) if path else os.getcwd()
@@ -951,8 +1062,8 @@ def run_mcp_server():
     def open_file_with_default(file_path: str) -> str:
         """Open file with default Windows application"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
         
         if not os.path.exists(file_path):
             return f"Error: File '{file_path}' not found"
@@ -968,8 +1079,8 @@ def run_mcp_server():
     def open_url_in_browser(url: str) -> str:
         """Open URL in default Windows browser"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
         
         url_message = json.dumps({"type": "open_url", "url": url})
         if send_to_netpaste(url_message, target_ip, default_port):
@@ -980,8 +1091,8 @@ def run_mcp_server():
     def open_in_vscode(path: str) -> str:
         """Open file or folder in VS Code on Windows"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
         
         if open_vscode(path, target_ip, default_port):
             return f"Opened in VS Code: {path}"
@@ -991,8 +1102,8 @@ def run_mcp_server():
     def send_notification(message: str) -> str:
         """Send notification to Windows desktop"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
         
         notify_message = json.dumps({"type": "notification", "message": message})
         if send_to_netpaste(notify_message, target_ip, default_port):
@@ -1003,8 +1114,8 @@ def run_mcp_server():
     def send_ls_output(directory: str = ".") -> str:
         """Send ls -la output to Windows clipboard"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
         
         try:
             result = subprocess.run(
@@ -1025,8 +1136,8 @@ def run_mcp_server():
     def send_git_output(command: str = "status") -> str:
         """Send git command output to Windows clipboard (status, diff, or log)"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
         
         git_commands = {
             "status": ["git", "status"],
@@ -1059,8 +1170,8 @@ def run_mcp_server():
     def send_current_path() -> str:
         """Send current working directory path to Windows clipboard"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
 
         cwd = os.getcwd()
         if paste_text(cwd, target_ip, default_port):
@@ -1079,8 +1190,8 @@ def run_mcp_server():
     def send_tmux_buffer_to_clipboard() -> str:
         """Send tmux buffer contents to Windows clipboard (equivalent to npt command)"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
 
         buffer_contents = get_tmux_buffer()
         if buffer_contents is None:
@@ -1097,8 +1208,8 @@ def run_mcp_server():
     def restart_netpaste_server() -> str:
         """Restart the NetPaste PowerShell server"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
 
         if restart_netpaste(target_ip, default_port):
             return "NetPaste server restart requested"
@@ -1108,8 +1219,8 @@ def run_mcp_server():
     def get_text_input_from_server(prompt: str = "Enter text:") -> str:
         """Show a text input dialog on the server and return the entered text"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
 
         text = get_text_from_server(prompt, target_ip, default_port)
         if text is None:
@@ -1122,8 +1233,8 @@ def run_mcp_server():
     def get_file_from_server_to_current_dir(destination_dir: str = ".") -> str:
         """Show a file selector dialog on the server and transfer selected file to specified directory"""
         target_ip = current_ip()
-        if not target_ip:
-            return "Error: Could not determine Windows IP. Set NETPASTE_IP environment variable."
+        if not target_ip and not candidate_addresses():
+            return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
 
         # Resolve destination directory
         dest_path = os.path.abspath(destination_dir)
@@ -1183,8 +1294,9 @@ Examples:
         """
     )
     
-    parser.add_argument('-i', '--ip', 
-                       help='Windows machine IP (auto-detected from mosh if not specified)')
+    parser.add_argument('-i', '--ip', default=os.environ.get('NETPASTE_IP'),
+                       help='Desktop address (default: NETPASTE_IP, else the newest mosh, Zellij or SSH '
+                            'login; addresses that do not answer are skipped for older ones)')
     parser.add_argument('-p', '--port', type=int, default=DEFAULT_PORT,
                        help=f'Port number (default: {DEFAULT_PORT})')
     parser.add_argument('-v', '--verbose', action='store_true',

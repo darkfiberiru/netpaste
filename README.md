@@ -33,6 +33,8 @@ git clone https://github.com/mobile-shell/mosh && cd mosh
 ```
 Only mosh-server on the remote box needs the flag; the mosh client on Windows is unchanged. To install without root, configure with `--prefix=$HOME/.local` and connect with `mosh --server=~/.local/bin/mosh-server …` (or make sure `~/.local/bin` is on the PATH for non-interactive SSH). Without any of this, set `NETPASTE_IP`.
 
+The desktop's address can also change without a new mosh connection (a new DHCP lease, a VPN), so the client gathers candidates from every source it has: the mosh journal lines, the Zellij web server's log and attached browsers, your current SSH logins from `who` (on systemd-logind systems these include the SSHFS mount's session, which reconnects after a move), and the address that answered last (`~/.config/netpaste/last_server.json`). It tries them newest first and moves on when one does not answer.
+
 **The journal must be persistent.** mosh-server runs as you, so its log lines go to your own per-user journal, which you can read without `sudo` or extra groups. journald keeps per-user journals only with persistent storage. With the volatile (`/run`) journal, everything lands in the system journal, which a normal user can't read, so detection silently finds nothing. Enable persistent storage once with a drop-in:
 
 ```bash
@@ -284,8 +286,8 @@ netpaste-mcp
 ```
 
 #### Environment Variables
-The MCP server respects these environment variables:
-- `NETPASTE_IP` - Target server IP (auto-detected from mosh if not set)
+The client and the MCP server respect these environment variables:
+- `NETPASTE_IP` - Target server IP. If unset, the client tries the addresses it knows, newest first (see [Network Discovery](#network-discovery))
 - `NETPASTE_PORT` - Target server port (default: 9999)
 
 ## Security
@@ -334,7 +336,7 @@ for Claude Code). The **Windows desktop** runs the server.
 | Everything | Python 3 with `cryptography` (`apt install python3-cryptography` or `pip install cryptography`); every session is encrypted, so it isn't optional |
 | Shell aliases | `client/netpaste.py` at `~/bin/netpaste.py` (a symlink into the repo in the tested setup) |
 | Everything | A network route to the Windows server on TCP 9999 (see [Windows Server](#windows-server-powershell)) |
-| Auto IP detection | mosh-server built with `--enable-syslog`, plus a persistent journald journal (`journalctl`); otherwise set `NETPASTE_IP` (see [Network Discovery](#network-discovery)) |
+| Auto IP detection | Any of: mosh-server built with `--enable-syslog` plus a persistent journald journal (`journalctl`), a Zellij web server, or SSH logins visible in `who`; the last server that answered is remembered. Otherwise set `NETPASTE_IP` (see [Network Discovery](#network-discovery)) |
 | `npd`, `npo`, `npcode` | An SSH server that Windows can reach, for the SSHFS mount (see [Related Tools](#related-tools-windows-server)) |
 | `npt`, `nptget`, tmux MCP tools | `tmux` |
 | `npgit`, `send_git_output` | `git` |
@@ -459,7 +461,7 @@ won't line up, because the drive shows your home directory instead of `/`.
 
 ## Network Configuration
 
-The system automatically detects the Windows host IP through mosh's syslog, but you can also:
+The system automatically detects the Windows host IP from mosh's syslog, Zellij's logs, your current SSH logins and the last server that answered (see [Network Discovery](#network-discovery)), but you can also:
 
 ```bash
 # Set explicit IP
