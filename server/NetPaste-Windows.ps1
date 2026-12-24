@@ -882,15 +882,142 @@ function Hide-ConsoleWindow {
     }
 }
 
+function ConvertFrom-RichText {
+    # The HTML, RTF and plain text of what is in a RichTextBox, after the user edited
+    # the formatted copy in the paste dialog. Walks a hidden copy character by
+    # character (SelectionFont reports one style for a mixed selection, so ranges
+    # can't be trusted) and maps what the dialog's toolbar can produce back to HTML:
+    # bold, italic, strike, underline, monospace (code; whole monospace paragraphs
+    # become a code block), bullets ("•<tab>" or RichEdit bullets), numbered items
+    # ("1.<tab>"), indented paragraphs (quotes), larger bold text (headings) and
+    # line breaks within a paragraph. Link targets are not kept; URLs in the text
+    # become links again.
+    param([string]$Rtf)
+
+    $box = New-Object System.Windows.Forms.RichTextBox
+    $null = $box.Handle
+    $box.Rtf = $Rtf
+    $text = $box.Text
+    $isMono = { param($font) $font -and $font.Name -match 'Consolas|Courier|Cascadia|Menlo|Mono' }
+    $encode = {
+        param([string]$s)
+        $s = [System.Net.WebUtility]::HtmlEncode($s)
+        $s = [regex]::Replace($s, '(?<![="])\bhttps?://[^\s<>&]+[^\s<>&.,;:!?)]', { param($m) "<a href=`"$($m.Value)`">$($m.Value)</a>" })
+        return ($s -replace "`v", '<br>')
+    }
+
+    # Paragraphs: [kind, html] where kind is p, h1-h3, pre, quote, ul or ol
+    $paragraphs = New-Object System.Collections.Generic.List[object]
+    $offset = 0
+    foreach ($line in ($text -split "`n")) {
+        $start = $offset
+        $offset += $line.Length + 1
+        $box.Select($start, 0)
+        $bullet = $box.SelectionBullet
+        $indent = $box.SelectionIndent + $box.SelectionHangingIndent
+        $body = $line
+        $bodyStart = $start
+        $kind = 'p'
+        if ($bullet) { $kind = 'ul' }
+        elseif ($line -match '^\s*[•◦▪-]\t') { $kind = 'ul'; $bodyStart += $Matches[0].Length; $body = $line.Substring($Matches[0].Length) }
+        elseif ($line -match '^\s*\d+[.)]\t') { $kind = 'ol'; $bodyStart += $Matches[0].Length; $body = $line.Substring($Matches[0].Length) }
+        elseif ($indent -gt 0) { $kind = 'quote' }
+
+        # Runs of characters with the same look
+        $runs = New-Object System.Collections.Generic.List[object]
+        $allMono = $body.Length -gt 0
+        $allBig = $body.Length -gt 0
+        $maxSize = 0
+        for ($i = 0; $i -lt $body.Length; $i++) {
+            $box.Select($bodyStart + $i, 1)
+            $font = $box.SelectionFont
+            $mono = [bool](& $isMono $font)
+            $size = if ($font) { $font.SizeInPoints } else { 11 }
+            if (-not $mono) { $allMono = $false }
+            if ($size -lt 13 -or -not ($font -and $font.Bold)) { $allBig = $false }
+            if ($size -gt $maxSize) { $maxSize = $size }
+            $key = if ($font) { "$($font.Bold)|$($font.Italic)|$($font.Strikeout)|$($font.Underline)|$mono" } else { 'none' }
+            if ($runs.Count -and $runs[$runs.Count - 1].Key -eq $key) {
+                $runs[$runs.Count - 1].Text += $body[$i]
+            }
+            else {
+                $runs.Add([pscustomobject]@{ Key = $key; Text = [string]$body[$i]; Font = $font; Mono = $mono })
+            }
+        }
+        if ($kind -eq 'p' -and $allMono -and $body.Trim()) { $kind = 'pre' }
+        if ($kind -eq 'p' -and $allBig) { $kind = if ($maxSize -ge 17) { 'h1' } elseif ($maxSize -ge 15) { 'h2' } else { 'h3' } }
+
+        $html = ''
+        foreach ($run in $runs) {
+            if ($kind -eq 'pre') { $html += [System.Net.WebUtility]::HtmlEncode(($run.Text -replace "`v", "`n")); continue }
+            $part = & $encode $run.Text
+            $font = $run.Font
+            if ($font) {
+                if ($run.Mono) { $part = "<code style=`"font-family:Consolas,Menlo,monospace`">$part</code>" }
+                if ($font.Strikeout) { $part = "<s>$part</s>" }
+                if ($font.Underline -and $part -notmatch '^<a ') { $part = "<u>$part</u>" }
+                if ($font.Italic) { $part = "<i>$part</i>" }
+                if ($font.Bold -and $kind -notmatch '^h\d$') { $part = "<b>$part</b>" }
+            }
+            $html += $part
+        }
+        $paragraphs.Add(@($kind, $html, $body.Trim().Length -eq 0))
+    }
+
+    # Group paragraphs: consecutive list items, quote lines and code lines share one block
+    $out = New-Object System.Text.StringBuilder
+    $i = 0
+    while ($i -lt $paragraphs.Count) {
+        $kind, $html, $empty = $paragraphs[$i]
+        if ($kind -in @('ul', 'ol', 'quote', 'pre')) {
+            $items = @()
+            while ($i -lt $paragraphs.Count -and $paragraphs[$i][0] -eq $kind) { $items += $paragraphs[$i][1]; $i++ }
+            switch ($kind) {
+                'ul' { [void]$out.Append('<ul>' + (($items | ForEach-Object { "<li>$_</li>" }) -join '') + '</ul>') }
+                'ol' { [void]$out.Append('<ol>' + (($items | ForEach-Object { "<li>$_</li>" }) -join '') + '</ol>') }
+                'quote' { [void]$out.Append('<blockquote style="border-left:3px solid #ccc;margin:0 0 0 4px;padding-left:10px;color:#555">' + ($items -join '<br>') + '</blockquote>') }
+                'pre' { [void]$out.Append('<pre style="font-family:Consolas,Menlo,monospace"><code>' + ($items -join "`n") + '</code></pre>') }
+            }
+            [void]$out.Append("`n")
+            continue
+        }
+        if (-not $empty) {
+            [void]$out.Append("<$kind>$html</$kind>`n")
+        }
+        $i++
+    }
+    $plain = ($text -replace "`v", "`n")
+    $result = [pscustomobject]@{ Html = $out.ToString().TrimEnd(); Rtf = $box.Rtf; Text = $plain }
+    $box.Dispose()
+    return $result
+}
+
 function Show-PasteDialog {
-    param([string]$Data, [string]$RemoteEndpoint)
+    # Plain text gets one editable box. Formatted text (client --format) also has
+    # HTML and RTF copies: tabs show the formatted text (open by default, and
+    # editable, with a small toolbar), the plain text and the raw HTML, so the user
+    # sees each copy before approving, and checkboxes pick which copies go on the
+    # clipboard. Editing the formatted text rebuilds all three copies from the edit
+    # (ConvertFrom-RichText), so Slack, Gmail, Docs and Word paste what was edited.
+    # Sets $script:editedText and, for formatted text, $script:editedHtml,
+    # $script:editedRtf and $script:pasteFormats (the ticked ones of 'text', 'html', 'rtf')
+    param([string]$Data, [string]$RemoteEndpoint, [string]$Html, [string]$Rtf)
+
+    $rich = [bool]$Rtf
+    $script:pasteFormats = @('text')
+    $script:editedHtml = $Html
+    $script:editedRtf = $Rtf
 
     try {
-        # Create a Windows Forms dialog with editable textbox
         Add-Type -AssemblyName System.Windows.Forms
         Add-Type -AssemblyName System.Drawing
-        
-        # Create form
+
+        $anchorAll = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor
+                     [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+        $anchorBottomRight = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
+        $anchorBottomLeft = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
+        $anchorTopLeft = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left
+
         $form = New-Object System.Windows.Forms.Form
         $form.Text = "NetPaste - Incoming Data from $RemoteEndpoint"
         $form.Size = New-Object System.Drawing.Size(700, 520)
@@ -898,85 +1025,229 @@ function Show-PasteDialog {
         $form.TopMost = $true
         $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::Sizable
         $form.MaximizeBox = $true
-        
-        # Create label
+
         $label = New-Object System.Windows.Forms.Label
         $label.Location = New-Object System.Drawing.Point(10, 10)
         $label.Size = New-Object System.Drawing.Size(660, 40)
-        $label.Text = "Received $($Data.Length) characters from $RemoteEndpoint`nEdit the text below if needed, then click 'Copy to Clipboard' or 'Cancel':"
-        
-        # Create textbox
-        $textBox = New-Object System.Windows.Forms.RichTextBox
-        $textBox.Location = New-Object System.Drawing.Point(10, 55)
-        $textBox.Size = New-Object System.Drawing.Size(660, 380)
-        $textBox.Multiline = $true
-        $textBox.AcceptsTab = $true
-        $textBox.WordWrap = $false
-        $textBox.ScrollBars = "Both"
-        $textBox.Font = New-Object System.Drawing.Font("Cascadia Code", 11)
-        # Fallback to Consolas if Cascadia Code is not available
-        if (-not $textBox.Font.Name.Contains("Cascadia")) {
-            $textBox.Font = New-Object System.Drawing.Font("Consolas", 11)
+        if ($rich) {
+            $label.Text = "Received formatted text ($($Data.Length) characters) from $RemoteEndpoint.`nEdit it in the Formatted tab if needed; the other tabs show what each copy will hold. Untick copies you don't want:"
         }
-        $textBox.Text = $Data
-        $textBox.SelectionStart = 0
-        $textBox.SelectionLength = 0
-        $textBox.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor 
-                         [System.Windows.Forms.AnchorStyles]::Bottom -bor 
-                         [System.Windows.Forms.AnchorStyles]::Left -bor 
-                         [System.Windows.Forms.AnchorStyles]::Right
-        
-        # Create Copy button
+        else {
+            $label.Text = "Received $($Data.Length) characters from $RemoteEndpoint`nEdit the text below if needed, then click 'Copy to Clipboard' or 'Cancel':"
+        }
+
+        $codeFont = New-Object System.Drawing.Font("Cascadia Code", 11)
+        # Fallback to Consolas if Cascadia Code is not available
+        if (-not $codeFont.Name.Contains("Cascadia")) {
+            $codeFont = New-Object System.Drawing.Font("Consolas", 11)
+        }
+        $newBox = {
+            param([bool]$ReadOnly)
+            $box = New-Object System.Windows.Forms.RichTextBox
+            $box.Multiline = $true
+            $box.AcceptsTab = $true
+            $box.WordWrap = $false
+            $box.ScrollBars = "Both"
+            $box.Font = $codeFont
+            $box.ReadOnly = $ReadOnly
+            $box.DetectUrls = $false
+            if ($ReadOnly) { $box.BackColor = [System.Drawing.SystemColors]::Window }
+            return $box
+        }
+
+        $checks = @{}
+        if ($rich) {
+            # Shared state for the event handlers (closures copy variables, not this table)
+            $state = @{ Edited = $false }
+
+            $editor = & $newBox $false
+            $editor.WordWrap = $true
+            $editor.Font = New-Object System.Drawing.Font("Calibri", 11)
+            try { $editor.Rtf = $Rtf }
+            catch { $editor.Text = $Data; Write-Host "Could not show the RTF copy: $($_.Exception.Message)" -ForegroundColor Yellow }
+            $editor.Modified = $false
+
+            $plainBox = & $newBox $true
+            $plainBox.Text = $Data
+            $htmlBox = & $newBox $true
+            $htmlBox.WordWrap = $true
+            $htmlBox.Text = $Html
+
+            # Formatting toolbar for the editor
+            $toolbar = New-Object System.Windows.Forms.FlowLayoutPanel
+            $toolbar.Location = New-Object System.Drawing.Point(10, 52)
+            $toolbar.Size = New-Object System.Drawing.Size(660, 30)
+            $toolbar.Anchor = $anchorTopLeft
+            $toggleStyle = {
+                param([System.Drawing.FontStyle]$Style)
+                $font = if ($editor.SelectionFont) { $editor.SelectionFont } else { $editor.Font }
+                $editor.SelectionFont = New-Object System.Drawing.Font($font, ($font.Style -bxor $Style))
+                $state.Edited = $true
+                $editor.Focus()
+            }.GetNewClosure()
+            $toggleCode = {
+                $font = if ($editor.SelectionFont) { $editor.SelectionFont } else { $editor.Font }
+                $name = if ($font.Name -match 'Consolas|Courier|Cascadia|Menlo|Mono') { 'Calibri' } else { 'Consolas' }
+                $editor.SelectionFont = New-Object System.Drawing.Font($name, $font.Size, $font.Style)
+                $state.Edited = $true
+                $editor.Focus()
+            }.GetNewClosure()
+            $toggleBullet = { $editor.SelectionBullet = -not $editor.SelectionBullet; $state.Edited = $true; $editor.Focus() }.GetNewClosure()
+            $toggleQuote = {
+                $editor.SelectionIndent = if ($editor.SelectionIndent -gt 0) { 0 } else { 24 }
+                $state.Edited = $true
+                $editor.Focus()
+            }.GetNewClosure()
+            foreach ($tool in @(
+                    @('B', 'Bold (Ctrl+B)', { & $toggleStyle ([System.Drawing.FontStyle]::Bold) }.GetNewClosure(), [System.Drawing.FontStyle]::Bold),
+                    @('I', 'Italic (Ctrl+I)', { & $toggleStyle ([System.Drawing.FontStyle]::Italic) }.GetNewClosure(), [System.Drawing.FontStyle]::Italic),
+                    @('S', 'Strikethrough', { & $toggleStyle ([System.Drawing.FontStyle]::Strikeout) }.GetNewClosure(), [System.Drawing.FontStyle]::Strikeout),
+                    @('Code', 'Code (monospace)', $toggleCode, [System.Drawing.FontStyle]::Regular),
+                    @('List', 'Bulleted list', $toggleBullet, [System.Drawing.FontStyle]::Regular),
+                    @('Quote', 'Quote (indent)', $toggleQuote, [System.Drawing.FontStyle]::Regular))) {
+                $button = New-Object System.Windows.Forms.Button
+                $button.Text = $tool[0]
+                $button.AutoSize = $true
+                $button.Height = 26
+                $button.Font = New-Object System.Drawing.Font("Segoe UI", 9, $tool[3])
+                $button.TabStop = $false
+                $tip = New-Object System.Windows.Forms.ToolTip
+                $tip.SetToolTip($button, $tool[1])
+                $button.add_Click($tool[2])
+                $toolbar.Controls.Add($button)
+            }
+            $editor.add_KeyDown({
+                param($sender, $e)
+                if ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::B) { & $toggleStyle ([System.Drawing.FontStyle]::Bold); $e.SuppressKeyPress = $true }
+                elseif ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::I) { & $toggleStyle ([System.Drawing.FontStyle]::Italic); $e.SuppressKeyPress = $true }
+            }.GetNewClosure())
+            $editor.add_TextChanged({ $state.Edited = $true }.GetNewClosure())
+
+            $tabs = New-Object System.Windows.Forms.TabControl
+            $tabs.Location = New-Object System.Drawing.Point(10, 85)
+            $tabs.Size = New-Object System.Drawing.Size(660, 352)
+            $tabs.Anchor = $anchorAll
+            foreach ($tab in @(@('Formatted', $editor), @('Plain text', $plainBox), @('HTML source', $htmlBox))) {
+                $page = New-Object System.Windows.Forms.TabPage
+                $page.Text = $tab[0]
+                $tab[1].Dock = [System.Windows.Forms.DockStyle]::Fill
+                $page.Controls.Add($tab[1])
+                $tabs.TabPages.Add($page) | Out-Null
+            }
+            # The formatted text is what opens first
+            $tabs.SelectedIndex = 0
+
+            # After an edit, the other tabs show the copies rebuilt from it
+            $refresh = {
+                if ($state.Edited -or $editor.Modified) {
+                    $converted = ConvertFrom-RichText -Rtf $editor.Rtf
+                    $state.Converted = $converted
+                    $plainBox.Text = $converted.Text
+                    $htmlBox.Text = $converted.Html
+                }
+            }.GetNewClosure()
+            $tabs.add_SelectedIndexChanged({ if ($tabs.SelectedIndex -ne 0) { & $refresh } }.GetNewClosure())
+
+            $form.Controls.Add($toolbar)
+            $form.Controls.Add($tabs)
+
+            $x = 10
+            foreach ($format in @(@('text', 'Plain text'), @('html', 'HTML'), @('rtf', 'RTF'))) {
+                $check = New-Object System.Windows.Forms.CheckBox
+                $check.Location = New-Object System.Drawing.Point($x, 448)
+                $check.Size = New-Object System.Drawing.Size(95, 24)
+                $check.Text = $format[1]
+                $check.Checked = [bool]($format[0] -ne 'html' -or $Html)
+                $check.Enabled = [bool]($format[0] -ne 'html' -or $Html)
+                $check.Anchor = $anchorBottomLeft
+                $form.Controls.Add($check)
+                $checks[$format[0]] = $check
+                $x += 100
+            }
+        }
+        else {
+            $textBox = & $newBox $false
+            $textBox.Text = $Data
+            $textBox.SelectionStart = 0
+            $textBox.SelectionLength = 0
+            $textBox.Location = New-Object System.Drawing.Point(10, 55)
+            $textBox.Size = New-Object System.Drawing.Size(660, 380)
+            $textBox.Anchor = $anchorAll
+            $form.Controls.Add($textBox)
+        }
+
         $copyButton = New-Object System.Windows.Forms.Button
         $copyButton.Location = New-Object System.Drawing.Point(480, 445)
         $copyButton.Size = New-Object System.Drawing.Size(120, 30)
         $copyButton.Text = "Copy to Clipboard"
-        $copyButton.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor 
-                             [System.Windows.Forms.AnchorStyles]::Right
+        $copyButton.Anchor = $anchorBottomRight
         $copyButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
-        
-        # Create Cancel button
+
         $cancelButton = New-Object System.Windows.Forms.Button
         $cancelButton.Location = New-Object System.Drawing.Point(605, 445)
         $cancelButton.Size = New-Object System.Drawing.Size(65, 30)
         $cancelButton.Text = "Cancel"
-        $cancelButton.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor 
-                               [System.Windows.Forms.AnchorStyles]::Right
+        $cancelButton.Anchor = $anchorBottomRight
         $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-        
-        # Add controls to form
+
+        # Nothing ticked means nothing to copy
+        if ($rich) {
+            $updateCopy = { $copyButton.Enabled = [bool]($checks.Values | Where-Object { $_.Checked }) }.GetNewClosure()
+            foreach ($check in $checks.Values) { $check.add_CheckedChanged($updateCopy) }
+        }
+
         $form.Controls.Add($label)
-        $form.Controls.Add($textBox)
         $form.Controls.Add($copyButton)
         $form.Controls.Add($cancelButton)
-        $form.AcceptButton = $copyButton
+        # Enter makes a new line in the editors; Ctrl+Enter or the button copies
+        if (-not $rich) { $form.AcceptButton = $copyButton }
         $form.CancelButton = $cancelButton
-        
-        # Show dialog and get result
+        if ($rich) {
+            $form.KeyPreview = $true
+            $form.add_KeyDown({
+                param($sender, $e)
+                if ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) { $copyButton.PerformClick(); $e.SuppressKeyPress = $true }
+            }.GetNewClosure())
+            $form.add_Shown({ $editor.Focus(); $editor.Select(0, 0) }.GetNewClosure())
+        }
+
         $result = $form.ShowDialog()
-        
+
         if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
-            # Return the edited text
-            $script:editedText = $textBox.Text
+            if ($rich) {
+                $script:editedText = $Data
+                if ($state.Edited -or $editor.Modified) {
+                    $converted = ConvertFrom-RichText -Rtf $editor.Rtf
+                    $script:editedText = $converted.Text
+                    $script:editedHtml = $converted.Html
+                    $script:editedRtf = $converted.Rtf
+                }
+                $script:pasteFormats = @($checks.Keys | Where-Object { $checks[$_].Checked -and $checks[$_].Enabled })
+            }
+            else {
+                $script:editedText = $textBox.Text
+            }
             return $true
         }
         return $false
     }
     catch {
-        # Fallback to simple Yes/No dialog if form creation fails
+        # Fallback to a console prompt if the form cannot be created
         Write-Host "`n=== PASTE REQUEST ===" -ForegroundColor Yellow
         Write-Host "From: $RemoteEndpoint" -ForegroundColor Cyan
         Write-Host "Length: $($Data.Length) characters" -ForegroundColor Cyan
+        if ($rich) { Write-Host "Formatted: HTML and RTF copies come with it; this prompt copies the plain text only" -ForegroundColor Cyan }
         Write-Host "Content:" -ForegroundColor Cyan
         Write-Host $Data -ForegroundColor White
         Write-Host "===================" -ForegroundColor Yellow
-        
+
         do {
             $response = Read-Host "Copy to clipboard? (y/n)"
         } while ($response -notmatch '^[yn]$')
-        
+
         if ($response -eq 'y') {
             $script:editedText = $Data
+            $script:pasteFormats = @('text')
             return $true
         }
         return $false
@@ -1849,13 +2120,48 @@ function Open-FileExplorer {
     }
 }
 
-function Set-ClipboardText {
-    [CmdletBinding(SupportsShouldProcess)]
-    param([string]$Text)
+function New-ClipboardHtml {
+    # The clipboard's "HTML Format" (CF_HTML): an ASCII header giving byte offsets,
+    # counted in UTF-8, of the document and of the fragment inside it
+    param([string]$Fragment)
 
-    if ($PSCmdlet.ShouldProcess("Clipboard", "Set text content")) {
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $prefix = "<html><head><meta charset=`"utf-8`"></head><body>`r`n<!--StartFragment-->"
+    $suffix = "<!--EndFragment-->`r`n</body></html>"
+    $header = "Version:0.9`r`nStartHTML:{0:D10}`r`nEndHTML:{1:D10}`r`nStartFragment:{2:D10}`r`nEndFragment:{3:D10}`r`n"
+    $startHtml = $utf8.GetByteCount(($header -f 0, 0, 0, 0))
+    $startFragment = $startHtml + $utf8.GetByteCount($prefix)
+    $endFragment = $startFragment + $utf8.GetByteCount($Fragment)
+    $endHtml = $endFragment + $utf8.GetByteCount($suffix)
+    $document = ($header -f $startHtml, $endHtml, $startFragment, $endFragment) + $prefix + $Fragment + $suffix
+    # A trailing NUL, outside EndHTML, for readers that expect a C string
+    return ,([byte[]]($utf8.GetBytes($document) + [byte]0))
+}
+
+function Set-ClipboardText {
+    # Plain text, plus HTML and RTF copies when given, set together so each app
+    # pastes the richest one it understands. Any of the three may be left out.
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$Text, [string]$Html, [string]$Rtf)
+
+    if (-not $PSCmdlet.ShouldProcess("Clipboard", "Set text content")) { return }
+    if (-not $Html -and -not $Rtf) {
         [System.Windows.Forms.Clipboard]::SetText($Text)
+        return
     }
+    $data = New-Object System.Windows.Forms.DataObject
+    if ($Text) {
+        $data.SetData([System.Windows.Forms.DataFormats]::UnicodeText, $Text)
+    }
+    if ($Html) {
+        # As raw bytes: .NET Framework would write a string in a code page, not UTF-8
+        $bytes = New-ClipboardHtml -Fragment $Html
+        $data.SetData([System.Windows.Forms.DataFormats]::Html, (New-Object System.IO.MemoryStream(,$bytes)))
+    }
+    if ($Rtf) {
+        $data.SetData([System.Windows.Forms.DataFormats]::Rtf, $Rtf)
+    }
+    [System.Windows.Forms.Clipboard]::SetDataObject($data, $true)
 }
 
 function Get-LocalIPAddress {
@@ -2268,9 +2574,17 @@ try {
                             }
                             "paste" {
                                 $textToClipboard = if ($messageData.text) { $messageData.text } else { $receivedText }
-                                if (Show-PasteDialog -Data $textToClipboard -RemoteEndpoint $remoteEndpoint) {
-                                    # Use the edited text from the dialog
-                                    Set-ClipboardText -Text $script:editedText
+                                # Formatted text comes with HTML and RTF copies (client --format)
+                                $pasteHtml = if ($messageData.html -is [string]) { $messageData.html } else { $null }
+                                $pasteRtf = if ($messageData.rtf -is [string]) { $messageData.rtf } else { $null }
+                                if (Show-PasteDialog -Data $textToClipboard -RemoteEndpoint $remoteEndpoint -Html $pasteHtml -Rtf $pasteRtf) {
+                                    # The copies the user left ticked
+                                    $formats = $script:pasteFormats
+                                    # (edited copies when the user changed the formatted text)
+                                    Set-ClipboardText `
+                                        -Text $(if ($formats -contains 'text') { $script:editedText } else { $null }) `
+                                        -Html $(if ($formats -contains 'html') { $script:editedHtml } else { $null }) `
+                                        -Rtf $(if ($formats -contains 'rtf') { $script:editedRtf } else { $null })
                                 }
                             }
                             default {

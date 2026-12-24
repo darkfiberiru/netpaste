@@ -241,7 +241,40 @@ npnotify "Build completed"
 
 # Open URL in browser
 npurl https://example.com
+
+# Formatted text: also puts HTML and RTF copies on the clipboard
+npf notes.md markdown
+npf review.txt slack
+some-tool --html | np --format=html
 ```
+
+### Formatted text (Slack, Gmail, Google Docs, Word, Outlook)
+
+`--format` (`-F`) says what the text is written in: `plain` (the default),
+`markdown`, `slack` (Slack's own markup: `*bold*`, `_italic_`, `~strike~`,
+`` `code` ``, ```` ``` ```` blocks, `>` quotes, `<url|label>` links) or `html`.
+Every format but `plain` puts three copies on the Windows clipboard: plain text,
+HTML and RTF, and each app pastes the richest one it understands. Slack, Gmail
+and Google Docs in a browser take the HTML; Word, Outlook and WordPad take the
+HTML or the RTF. The client does the conversion; the server only stores the copies.
+
+The format is never guessed, because the same marks mean different things:
+`*x*` is bold in Slack markup but italic in markdown.
+
+For formatted text the paste dialog on Windows opens on the **Formatted** tab,
+which shows the text as it will paste and can be edited like a small word
+processor: a toolbar for bold, italic, strikethrough, code, bullets and quotes,
+plus Ctrl+B and Ctrl+I. Ctrl+Enter copies. When you edit it, all three copies are
+rebuilt from your edit, so Slack, Gmail, Docs and Word paste what you see. The
+**Plain text** and **HTML source** tabs are read-only and show what those copies
+will hold. A checkbox for each copy, all ticked by default, picks which of them
+go on the clipboard; unticking all but plain text pastes it unformatted.
+
+Rebuilding from an edit keeps what the toolbar can make (bold, italic, strike,
+underline, code and code blocks, bullets and numbered items, quotes, headings,
+line breaks). Link labels are lost: a link becomes its label text, and URLs
+written out in the text become links again. Without an edit the client's copies
+are used unchanged.
 
 ### Direct Python Client Usage
 ```bash
@@ -341,6 +374,7 @@ for Claude Code). The **Windows desktop** runs the server.
 | `npt`, `nptget`, tmux MCP tools | `tmux` |
 | `npgit`, `send_git_output` | `git` |
 | Shell aliases | zsh or bash, sourcing `client/.zshrc.np` |
+| `--format markdown` | `markdown-it-py` (`apt install python3-markdown-it`; installed for you with the MCP server). `slack` and `html` need nothing extra |
 | MCP server | Python 3.10+, `mcp[cli]>=2.3,<3` (installed for you by `uv`/`uvx` or `pip install -e .`), the [Claude Code](https://claude.com/claude-code) CLI, and [`uv`](https://docs.astral.sh/uv/) for the recommended install |
 
 ### Windows desktop (server side)

@@ -19,8 +19,9 @@ import hmac
 import secrets
 import json
 import asyncio
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 try:
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -822,10 +823,350 @@ def path_message(msg_type, path):
             log(f"wslpath failed for {abs_path}: {e}")
     return json.dumps(message)
 
-def paste_text(text, ip=None, port=DEFAULT_PORT):
-    """Send text to be pasted to clipboard"""
-    paste_message = json.dumps({"type": "paste", "text": text})
-    return send_to_netpaste(paste_message, ip, port)
+# Clipboard formats. 'plain' puts only text on the clipboard. The others also put an
+# HTML copy there, which apps that take rich text (Slack, Gmail, Google Docs, Word,
+# Outlook) paste with its formatting; everything else still gets the plain text.
+# The plain text is the source as given, except for 'html', where it is the page's text.
+CLIPBOARD_FORMATS = ('plain', 'markdown', 'slack', 'html')
+# Inline styles, because pasting keeps styles on elements but not <style> sheets, and
+# Google Docs and Gmail show <code> in the body font without one
+CODE_STYLE = 'font-family:Consolas,Menlo,monospace'
+QUOTE_STYLE = 'border-left:3px solid #ccc;margin:0 0 0 4px;padding-left:10px;color:#555'
+
+class FormatError(ValueError):
+    """Text that cannot be converted to the requested clipboard format"""
+
+def style_html(fragment):
+    """Add the inline styles above to code, code blocks and quotes"""
+    fragment = re.sub(r'<code(?=[ >])', f'<code style="{CODE_STYLE}"', fragment)
+    fragment = re.sub(r'<pre(?=[ >])', f'<pre style="{CODE_STYLE}"', fragment)
+    return re.sub(r'<blockquote(?=[ >])', f'<blockquote style="{QUOTE_STYLE}"', fragment)
+
+def markdown_to_html(text):
+    """CommonMark plus GitHub-style tables and ~~strikethrough~~"""
+    try:
+        from markdown_it import MarkdownIt
+    except ImportError:
+        raise FormatError("markdown needs markdown-it-py: sudo apt install python3-markdown-it, "
+                          "or pip install markdown-it-py")
+    # html=False: raw HTML in the source is shown as text, not passed to the clipboard
+    renderer = MarkdownIt('commonmark', {'html': False}).enable(['table', 'strikethrough'])
+    return style_html(renderer.render(text))
+
+def escape_html(text):
+    return text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+
+def safe_href(url):
+    """Only web and mail links; anything else is shown as text"""
+    return re.match(r'(?i)^(https?://|mailto:)', url) is not None
+
+# Slack inline marks: *bold*, _italic_, ~strike~. A mark opens before a non-space and
+# closes after one, and is not part of a word, so snake_case and 2*3*4 stay as they are
+SLACK_MARKS = [(re.compile(rf'(?<![\w{re.escape(m)}]){re.escape(m)}(?=\S)(.+?)(?<=\S){re.escape(m)}(?![\w{re.escape(m)}])'), tag)
+               for m, tag in (('*', 'b'), ('_', 'i'), ('~', 's'))]
+SLACK_TOKEN = re.compile(r'```(.+?)```|`([^`\n]+)`|<((?:https?://|mailto:)[^|>\s]+)(?:\|([^>]*))?>')
+
+def slack_inline(text):
+    """One line of Slack markup to HTML: code spans and <url|label> links first, since
+    marks inside them are literal, then bold, italic and strike in the rest"""
+    out, pos = [], 0
+    def marks(segment):
+        segment = escape_html(segment)
+        for pattern, tag in SLACK_MARKS:
+            segment = pattern.sub(rf'<{tag}>\1</{tag}>', segment)
+        return segment
+    for match in SLACK_TOKEN.finditer(text):
+        out.append(marks(text[pos:match.start()]))
+        code = match.group(1) if match.group(1) is not None else match.group(2)
+        if code is not None:
+            out.append(f'<code>{escape_html(code)}</code>')
+        else:
+            url = match.group(3)
+            label = match.group(4) or url
+            out.append(f'<a href="{escape_html(url)}">{marks(label)}</a>')
+        pos = match.end()
+    out.append(marks(text[pos:]))
+    return ''.join(out)
+
+SLACK_BULLET = re.compile(r'^\s*(?:[-*•◦▪])\s+(.*)$')
+SLACK_NUMBERED = re.compile(r'^\s*\d+[.)]\s+(.*)$')
+
+def slack_to_html(text):
+    """Slack's mrkdwn: *bold*, _italic_, ~strike~, `code`, ```code blocks```, > quotes,
+    <url|label> links, and the - / • / 1. lists Slack's composer turns into lists.
+    Single newlines are line breaks, blank lines end a paragraph."""
+    blocks = []          # finished HTML blocks
+    para = []            # lines of the paragraph being built
+    quote = []           # lines of the quote being built
+    items, list_tag = [], None
+
+    def flush_para():
+        if para:
+            blocks.append('<p>' + '<br>'.join(slack_inline(line) for line in para) + '</p>')
+            para.clear()
+    def flush_quote():
+        if quote:
+            blocks.append('<blockquote>' + '<br>'.join(slack_inline(line) for line in quote) + '</blockquote>')
+            quote.clear()
+    def flush_list():
+        nonlocal list_tag
+        if items:
+            blocks.append(f'<{list_tag}>' + ''.join(f'<li>{slack_inline(i)}</li>' for i in items) + f'</{list_tag}>')
+            items.clear()
+        list_tag = None
+    def flush_all():
+        flush_para(); flush_quote(); flush_list()
+
+    lines = text.replace('\r\n', '\n').split('\n')
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.lstrip().startswith('```'):
+            # A code block: from this ``` to the next, which may be on the same line
+            flush_all()
+            body = line.lstrip()[3:]
+            if '```' in body:
+                code = body[:body.index('```')]
+            else:
+                code_lines = [body] if body else []
+                i += 1
+                while i < len(lines) and '```' not in lines[i]:
+                    code_lines.append(lines[i])
+                    i += 1
+                if i < len(lines):
+                    tail = lines[i][:lines[i].index('```')]
+                    if tail:
+                        code_lines.append(tail)
+                code = '\n'.join(code_lines)
+            blocks.append(f'<pre><code>{escape_html(code)}</code></pre>')
+        elif line.startswith('>'):
+            flush_para(); flush_list()
+            quote.append(line[1:].lstrip(' '))
+        elif SLACK_BULLET.match(line) or SLACK_NUMBERED.match(line):
+            flush_para(); flush_quote()
+            bullet = SLACK_BULLET.match(line)
+            tag = 'ul' if bullet else 'ol'
+            if list_tag != tag:
+                flush_list()
+                list_tag = tag
+            items.append((bullet or SLACK_NUMBERED.match(line)).group(1))
+        elif not line.strip():
+            flush_all()
+        else:
+            flush_quote(); flush_list()
+            para.append(line)
+        i += 1
+    flush_all()
+    return style_html('\n'.join(blocks))
+
+class _TextExtractor(HTMLParser):
+    """The readable text of an HTML fragment, with line breaks where blocks end"""
+    BLOCKS = {'p', 'div', 'br', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+              'blockquote', 'pre', 'ul', 'ol', 'table', 'hr'}
+    SKIP = {'script', 'style', 'head', 'title'}
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts, self.skipping = [], 0
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skipping += 1
+        elif tag == 'li':
+            self.parts.append('\n- ')
+        elif tag in self.BLOCKS:
+            self.parts.append('\n')
+    def handle_endtag(self, tag):
+        if tag in self.SKIP:
+            self.skipping = max(0, self.skipping - 1)
+        elif tag in self.BLOCKS and tag != 'li':
+            self.parts.append('\n')
+    def handle_data(self, data):
+        if not self.skipping:
+            self.parts.append(data)
+
+def html_to_text(fragment):
+    extractor = _TextExtractor()
+    extractor.feed(fragment)
+    extractor.close()
+    text = ''.join(extractor.parts)
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(line.rstrip() for line in text.split('\n'))).strip()
+
+def rtf_escape(text):
+    """RTF text: backslash, braces and non-ASCII escaped (\\uN? takes a signed 16-bit
+    value, so characters beyond the BMP go as their UTF-16 surrogate pair)"""
+    out = []
+    for ch in text:
+        if ch in '\\{}':
+            out.append('\\' + ch)
+        elif ch == '\n':
+            out.append('\\line ')
+        elif ch == '\t':
+            out.append('\\tab ')
+        elif ord(ch) < 0x20:
+            continue
+        elif ord(ch) < 0x80:
+            out.append(ch)
+        else:
+            code = ord(ch)
+            units = [code] if code <= 0xFFFF else [0xD800 + ((code - 0x10000) >> 10),
+                                                   0xDC00 + ((code - 0x10000) & 0x3FF)]
+            for unit in units:
+                out.append(f'\\u{unit - 0x10000 if unit > 0x7FFF else unit}?')
+    return ''.join(out)
+
+class _RtfWriter(HTMLParser):
+    """RTF for the HTML this client produces (and the common tags of pasted HTML):
+    paragraphs, headings, bold/italic/strike, code, code blocks, quotes, lists, links,
+    and tables as tab-separated rows. Other tags keep their text and lose their look."""
+    INLINE = {'b': '\\b ', 'strong': '\\b ', 'i': '\\i ', 'em': '\\i ', 's': '\\strike ',
+              'del': '\\strike ', 'strike': '\\strike ', 'u': '\\ul ', 'code': '\\f1 '}
+    HEADING_SIZE = {'h1': 36, 'h2': 32, 'h3': 28, 'h4': 24, 'h5': 22, 'h6': 22}   # half-points
+    SKIP = {'script', 'style', 'head', 'title'}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out = []
+        self.lists = []          # stack of [tag, next number]
+        self.quote = 0
+        self.pre = 0
+        self.skipping = 0
+        self.link = []           # hrefs of open <a>
+        self.cells = 0           # cells written in the current table row
+        self.at_start = True     # nothing written in the current paragraph yet
+
+    def new_paragraph(self, extra=''):
+        if not self.at_start:
+            self.out.append('\\par\n')
+        indent = 360 * (len(self.lists) + self.quote)
+        self.out.append(f'\\pard\\sa120\\li{indent}{extra} ')
+        self.at_start = True
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skipping += 1
+        elif tag in self.INLINE:
+            self.out.append('{' + self.INLINE[tag])
+        elif tag in self.HEADING_SIZE:
+            self.new_paragraph()
+            self.out.append('{\\b\\fs%d ' % self.HEADING_SIZE[tag])
+        elif tag in ('p', 'div', 'tr'):
+            self.new_paragraph()
+            self.cells = 0
+        elif tag == 'blockquote':
+            self.quote += 1
+            self.new_paragraph()
+        elif tag == 'pre':
+            self.pre += 1
+            self.new_paragraph()
+            self.out.append('{\\f1 ')
+        elif tag in ('ul', 'ol'):
+            self.lists.append([tag, 1])
+        elif tag == 'li':
+            marker = '\\bullet'
+            if self.lists and self.lists[-1][0] == 'ol':
+                marker = f'{self.lists[-1][1]}.'
+                self.lists[-1][1] += 1
+            self.new_paragraph('\\fi-360')
+            self.out.append(f'{marker}\\tab ')
+            self.at_start = False
+        elif tag in ('td', 'th'):
+            if self.cells:
+                self.out.append('\\tab ')
+            self.cells += 1
+            if tag == 'th':
+                self.out.append('{\\b ')
+        elif tag == 'br':
+            self.out.append('\\line ')
+        elif tag == 'hr':
+            self.new_paragraph()
+            self.out.append('\\brdrb\\brdrs\\brdrw10\\brsp20 ')
+            self.at_start = False
+        elif tag == 'a':
+            href = dict(attrs).get('href') or ''
+            if safe_href(href):
+                self.out.append('{\\field{\\*\\fldinst{HYPERLINK "%s"}}{\\fldrslt{\\ul ' % rtf_escape(href).replace('"', ''))
+                self.link.append(True)
+            else:
+                self.link.append(False)
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP:
+            self.skipping = max(0, self.skipping - 1)
+        elif tag in self.INLINE:
+            self.out.append('}')
+        elif tag in self.HEADING_SIZE:
+            self.out.append('}')
+        elif tag == 'th':
+            self.out.append('}')
+        elif tag == 'blockquote':
+            self.quote = max(0, self.quote - 1)
+            self.new_paragraph()
+        elif tag == 'pre':
+            self.pre = max(0, self.pre - 1)
+            self.out.append('}')
+        elif tag in ('ul', 'ol'):
+            if self.lists:
+                self.lists.pop()
+            self.new_paragraph()
+        elif tag == 'a' and self.link:
+            if self.link.pop():
+                self.out.append('}}}')
+
+    def handle_data(self, data):
+        if self.skipping:
+            return
+        if not self.pre:
+            # Whitespace with a newline between tags is layout, not text
+            if not data.strip() and '\n' in data:
+                return
+            # HTML whitespace: runs collapse to one space, and a newline is not a break
+            data = re.sub(r'\s+', ' ', data)
+            if self.at_start:
+                data = data.lstrip()
+        else:
+            data = data.rstrip('\n') if data.endswith('\n') else data
+        if data:
+            self.out.append(rtf_escape(data))
+            self.at_start = False
+
+def html_to_rtf(fragment):
+    writer = _RtfWriter()
+    writer.feed(fragment)
+    writer.close()
+    body = ''.join(writer.out)
+    # Unbalanced HTML must not unbalance the RTF: close what is still open
+    depth = len(re.findall(r'(?<!\\)\{', body)) - len(re.findall(r'(?<!\\)\}', body))
+    body += '}' * max(depth, 0)
+    return ('{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1'
+            '{\\fonttbl{\\f0\\fswiss Calibri;}{\\f1\\fmodern Consolas;}}'
+            '\\f0\\fs22\n' + body + '\\par\n}')
+
+def clipboard_content(text, fmt='plain'):
+    """(plain text, HTML fragment, RTF document) for text in one of CLIPBOARD_FORMATS;
+    the last two are None for 'plain'"""
+    if fmt == 'plain':
+        return text, None, None
+    if fmt == 'markdown':
+        plain, html = text, markdown_to_html(text)
+    elif fmt == 'slack':
+        plain, html = text, slack_to_html(text)
+    elif fmt == 'html':
+        plain, html = html_to_text(text), text
+    else:
+        raise FormatError(f"Unknown format '{fmt}'; use one of: {', '.join(CLIPBOARD_FORMATS)}")
+    return plain, html, html_to_rtf(html)
+
+def paste_text(text, ip=None, port=DEFAULT_PORT, fmt='plain'):
+    """Send text to be pasted to clipboard, with HTML and RTF copies for the rich formats"""
+    try:
+        plain, html, rtf = clipboard_content(text, fmt)
+    except FormatError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return False
+    message = {"type": "paste", "text": plain}
+    if html is not None:
+        message["html"] = html
+        message["rtf"] = rtf
+    return send_to_netpaste(json.dumps(message), ip, port)
 
 def open_explorer(path, ip=None, port=DEFAULT_PORT):
     """Send file explorer request"""
@@ -960,14 +1301,14 @@ def get_file_from_server(destination_dir=".", ip=None, port=DEFAULT_PORT):
         print("Invalid or no response from server", file=sys.stderr)
         return None
 
-def paste_from_stdin(ip=None, port=DEFAULT_PORT):
+def paste_from_stdin(ip=None, port=DEFAULT_PORT, fmt='plain'):
     """Read from stdin and paste"""
     try:
         data = sys.stdin.read()
         if not data.strip():
             print("No data received from stdin", file=sys.stderr)
             return False
-        return paste_text(data, ip, port)
+        return paste_text(data, ip, port, fmt)
     except KeyboardInterrupt:
         print("\nOperation cancelled")
         return False
@@ -987,7 +1328,9 @@ def run_mcp_server():
         instructions=(
             "NetPaste MCP Server - Send data to Windows clipboard and control Windows applications from Linux/WSL. "
             "The user may refer to tools by their shell alias names:\n"
-            "  np / npf       -> send_to_clipboard / send_file_to_clipboard\n"
+            "  np / npf       -> send_to_clipboard / send_file_to_clipboard "
+            "(format='markdown', 'slack' or 'html' for text that should paste formatted, "
+            "e.g. into Slack, Gmail or Docs; the format the text is written in, never guessed)\n"
             "  npd            -> open_explorer\n"
             "  npo            -> open_file_with_default\n"
             "  npcode         -> open_in_vscode\n"
@@ -1015,19 +1358,31 @@ def run_mcp_server():
     default_port = int(os.environ.get('NETPASTE_PORT', DEFAULT_PORT))
     
     @mcp.tool()
-    def send_to_clipboard(text: str) -> str:
-        """Send text to Windows clipboard via NetPaste"""
+    def send_to_clipboard(text: str, format: Literal['plain', 'markdown', 'slack', 'html'] = 'plain') -> str:
+        """Send text to Windows clipboard via NetPaste.
+
+        format: 'plain' (default) puts only the text on the clipboard. 'markdown',
+        'slack' (Slack mrkdwn: *bold*, _italic_, `code`, > quote, <url|label>) and
+        'html' also put HTML and RTF copies there, so Slack, Gmail, Google Docs, Word
+        and Outlook paste it formatted. Pick the format the text is written in:
+        *x* is bold in Slack markup but italic in markdown."""
         target_ip = current_ip()
         if not target_ip and not candidate_addresses():
             return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
         
-        if paste_text(text, target_ip, default_port):
-            return f"Successfully sent {len(text)} characters to clipboard"
+        try:
+            clipboard_content(text, format)
+        except FormatError as e:
+            return f"Error: {e}"
+        if paste_text(text, target_ip, default_port, format):
+            suffix = '' if format == 'plain' else f' (as {format}, with HTML and RTF copies)'
+            return f"Successfully sent {len(text)} characters to clipboard{suffix}"
         return "Failed to send text to clipboard"
     
     @mcp.tool()
-    def send_file_to_clipboard(file_path: str) -> str:
-        """Send file contents to Windows clipboard"""
+    def send_file_to_clipboard(file_path: str, format: Literal['plain', 'markdown', 'slack', 'html'] = 'plain') -> str:
+        """Send file contents to Windows clipboard. format is as for send_to_clipboard:
+        the format the file is written in ('plain', 'markdown', 'slack' or 'html')."""
         target_ip = current_ip()
         if not target_ip and not candidate_addresses():
             return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
@@ -1035,8 +1390,13 @@ def run_mcp_server():
         try:
             with open(file_path, 'r') as f:
                 content = f.read()
-            if paste_text(content, target_ip, default_port):
-                return f"Successfully sent contents of {file_path} ({len(content)} characters) to clipboard"
+            try:
+                clipboard_content(content, format)
+            except FormatError as e:
+                return f"Error: {e}"
+            if paste_text(content, target_ip, default_port, format):
+                suffix = '' if format == 'plain' else f' as {format}'
+                return f"Successfully sent contents of {file_path} ({len(content)} characters) to clipboard{suffix}"
             return f"Failed to send contents of {file_path} to clipboard"
         except FileNotFoundError:
             return f"Error: File '{file_path}' not found"
@@ -1297,6 +1657,10 @@ Examples:
     parser.add_argument('-i', '--ip', default=os.environ.get('NETPASTE_IP'),
                        help='Desktop address (default: NETPASTE_IP, else the newest mosh, Zellij or SSH '
                             'login; addresses that do not answer are skipped for older ones)')
+    parser.add_argument('-F', '--format', choices=CLIPBOARD_FORMATS, default='plain',
+                       help='What the pasted text is written in (with -t, -s or piped input). '
+                            'markdown, slack and html also put HTML and RTF copies on the clipboard, '
+                            'so Slack, Gmail, Docs, Word and Outlook paste it formatted (default: plain)')
     parser.add_argument('-p', '--port', type=int, default=DEFAULT_PORT,
                        help=f'Port number (default: {DEFAULT_PORT})')
     parser.add_argument('-v', '--verbose', action='store_true',
@@ -1408,7 +1772,7 @@ Examples:
     success = False
     
     if args.text:
-        success = paste_text(args.text, args.ip, args.port)
+        success = paste_text(args.text, args.ip, args.port, args.format)
     elif args.explorer is not None:
         # Pass the path directly - function will resolve it
         success = open_explorer(args.explorer, args.ip, args.port)
@@ -1423,7 +1787,7 @@ Examples:
     elif args.restart:
         success = restart_netpaste(args.ip, args.port)
     elif args.stdin:
-        success = paste_from_stdin(args.ip, args.port)
+        success = paste_from_stdin(args.ip, args.port, args.format)
     
     sys.exit(0 if success else 1)
 

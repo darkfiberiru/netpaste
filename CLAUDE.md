@@ -92,7 +92,7 @@ python3 client/netpaste.py -m                            # MCP server mode (driv
 The system uses a custom protocol with these message types:
 
 ### Client-to-Server Messages:
-- `paste` - Clipboard operations
+- `paste` - Clipboard operations. `text`, plus optional `html` (a fragment) and `rtf` (a document) for formatted text; the client builds both from `--format markdown|slack|html` (`clipboard_content()`), and the server wraps the HTML as CF_HTML (`New-ClipboardHtml`) and sets all three in one DataObject. The paste dialog opens on an editable Formatted tab (RichTextBox with a toolbar); after an edit `ConvertFrom-RichText` rebuilds all three copies from it. Read-only tabs show the plain text and HTML, and a checkbox per copy (all ticked) picks what is copied
 - `explorer` - Open file explorer
 - `open_file` - Open files with default application
 - `open_url` - Open URLs in browser

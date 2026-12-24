@@ -1,8 +1,8 @@
 # np - Send piped input to NetPaste (most common use case)
-np() { if [ -t 0 ]; then echo "Error: np requires piped input"; echo "Usage: echo 'text' | np"; echo "       cat file.txt | np"; echo "       ps aux | np"; return 1; fi; python3 ~/bin/netpaste.py -s; }
+np() { if [ -t 0 ]; then echo "Error: np requires piped input"; echo "Usage: echo 'text' | np [--format=markdown|slack|html]"; echo "       cat file.txt | np"; echo "       ps aux | np"; return 1; fi; python3 ~/bin/netpaste.py -s "$@"; }
 
 # npf - Send file contents to NetPaste
-npf() { if [ $# -eq 0 ]; then echo "Usage: npf <filename>"; echo "Send file contents to NetPaste clipboard"; return 1; fi; local file="$1"; if [ ! -f "$file" ]; then echo "Error: File '$file' not found"; return 1; fi; cat "$file" | python3 ~/bin/netpaste.py; }
+npf() { if [ $# -eq 0 ]; then echo "Usage: npf <filename> [plain|markdown|slack|html]"; echo "Send file contents to NetPaste clipboard; a format other than plain also sends HTML and RTF copies"; return 1; fi; local file="$1"; local format="${2:-plain}"; if [ ! -f "$file" ]; then echo "Error: File '$file' not found"; return 1; fi; python3 ~/bin/netpaste.py -s --format="$format" < "$file"; }
 
 # npd - Send current directory to NetPaste file explorer
 npd() { local dir="${1:-.}"; python3 ~/bin/netpaste.py -e "$dir"; }
