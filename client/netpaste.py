@@ -1009,7 +1009,22 @@ def markdown_to_html(text):
                           "or pip install markdown-it-py")
     # html=False: raw HTML in the source is shown as text, not passed to the clipboard
     renderer = MarkdownIt('commonmark', {'html': False}).enable(['table', 'strikethrough'])
-    return style_html(renderer.render(text))
+    return style_html(task_items(renderer.render(text)))
+
+# A GitHub-style task list item, "- [ ] todo" or "- [x] done", as markdown-it renders it
+# (the text may sit in a <p> in a loose list)
+TASK_ITEM = re.compile(r'<li>(\s*<p>)?\[([ xX])\] ')
+
+def task_items(html):
+    """Show task list items with a box character instead of a bullet. Characters, not
+    <input type=checkbox>: Gmail, Slack and Docs drop form controls when pasting"""
+    def box(m):
+        # Ballot box, and ballot box with X. Not U+2611 (box with check): desktop Gmail
+        # draws it as a green emoji, U+FE0E or not. Not U+1F5F9 (box with bold check):
+        # Android's fonts lack it. U+2612 draws as a plain box everywhere tested
+        mark = '\u2612' if m.group(2) in 'xX' else '\u2610'
+        return f'<li class="task" style="list-style-type:none">{m.group(1) or ""}{mark} '
+    return TASK_ITEM.sub(box, html)
 
 def escape_html(text):
     return text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
@@ -1200,6 +1215,7 @@ class _RtfWriter(HTMLParser):
         self.link = []           # hrefs of open <a>
         self.cells = 0           # cells written in the current table row
         self.at_start = True     # nothing written in the current paragraph yet
+        self.item_empty = False  # a list item just started: its first <p> continues its line
 
     def new_paragraph(self, extra=''):
         if not self.at_start:
@@ -1209,6 +1225,8 @@ class _RtfWriter(HTMLParser):
         self.at_start = True
 
     def handle_starttag(self, tag, attrs):
+        if tag not in ('p', 'div', 'li'):
+            self.item_empty = False
         if tag in self.SKIP:
             self.skipping += 1
         elif tag in self.INLINE:
@@ -1216,6 +1234,9 @@ class _RtfWriter(HTMLParser):
         elif tag in self.HEADING_SIZE:
             self.new_paragraph()
             self.out.append('{\\b\\fs%d ' % self.HEADING_SIZE[tag])
+        elif tag in ('p', 'div') and self.item_empty:
+            # A loose list wraps each item's text in <p>: keep it on the bullet's line
+            self.item_empty = False
         elif tag in ('p', 'div', 'tr'):
             self.new_paragraph()
             self.cells = 0
@@ -1228,6 +1249,11 @@ class _RtfWriter(HTMLParser):
             self.out.append('{\\f1 ')
         elif tag in ('ul', 'ol'):
             self.lists.append([tag, 1])
+        elif tag == 'li' and dict(attrs).get('class') == 'task':
+            # The box character starts the item's text, in place of the bullet
+            self.new_paragraph('\\fi-360')
+            self.at_start = False
+            self.item_empty = True
         elif tag == 'li':
             marker = '\\bullet'
             if self.lists and self.lists[-1][0] == 'ol':
@@ -1236,6 +1262,7 @@ class _RtfWriter(HTMLParser):
             self.new_paragraph('\\fi-360')
             self.out.append(f'{marker}\\tab ')
             self.at_start = False
+            self.item_empty = True
         elif tag in ('td', 'th'):
             if self.cells:
                 self.out.append('\\tab ')
@@ -1293,6 +1320,7 @@ class _RtfWriter(HTMLParser):
         else:
             data = data.rstrip('\n') if data.endswith('\n') else data
         if data:
+            self.item_empty = False
             self.out.append(rtf_escape(data))
             self.at_start = False
 

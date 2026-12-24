@@ -258,6 +258,12 @@ HTML and RTF, and each app pastes the richest one it understands. Slack, Gmail
 and Google Docs in a browser take the HTML; Word, Outlook and WordPad take the
 HTML or the RTF. The client does the conversion; the server only stores the copies.
 
+Markdown is CommonMark plus tables, `~~strikethrough~~` and GitHub-style task
+lists: `- [ ] todo` and `- [x] done` paste as ☐ and ☒ in place of the bullet.
+They are characters, not checkboxes you can click, because Gmail, Slack and
+Docs drop form controls when pasting. The done box is ☒, not ☑, because desktop
+Gmail turns ☑ into a green emoji, and Android lacks the boxed check 🗹.
+
 The format is never guessed from the text, because the same marks mean different
 things: `*x*` is bold in Slack markup but italic in markdown. Files are the one
 exception: `npf` and the MCP `send_file_to_clipboard` take the format from the
