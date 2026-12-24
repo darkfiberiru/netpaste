@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "NetPaste MCP Server - Send data to Windows clipboard from Linux/WSL"
 requires-python = ">=3.10"
 dependencies = [
-    "mcp[cli]>=2.3.0,<3",
+    "mcp[cli,skills]>=2.4.0,<3",
     "cryptography>=45.0.0",
     "markdown-it-py>=3.0",
 ]
@@ -21,8 +21,9 @@ build-backend = "setuptools.build_meta"
 include = ["client*"]
 
 [tool.setuptools.package-data]
-client = ["*.py"]
-# uvx builds this package once and reuses the build; rebuild it when the
-# client changes too, not only this file, so the MCP server runs the code here
+client = ["*.py", "skills/*/SKILL.md"]
+# uvx (uv 0.8) reuses its cached environment for this package until the
+# dependencies change: these keys do not make it rebuild when the source changes.
+# Run uvx with --refresh-package netpaste-mcp (under a second) to run current code
 [tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "client/*.py" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "client/*.py" }, { file = "client/skills/**/*.md" }]

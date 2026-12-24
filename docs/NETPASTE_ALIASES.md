@@ -36,22 +36,28 @@ np() {
 
 # npf - Send file contents to NetPaste
 # Usage: npf filename [plain|markdown|slack|html]
+# Without a format it comes from the extension: .md markdown, .html html, else plain
+# (.md falls back to plain, with a note, when markdown-it-py is not installed).
 # A format other than plain also sends HTML and RTF copies
 npf() {
     if [ $# -eq 0 ]; then
         echo "Usage: npf <filename> [plain|markdown|slack|html]"
-        echo "Send file contents to NetPaste clipboard; a format other than plain also sends HTML and RTF copies"
+        echo "Send file contents to NetPaste clipboard; the format defaults from the extension (.md markdown, .html html, else plain); one other than plain also sends HTML and RTF copies"
         return 1
     fi
 
     local file="$1"
-    local format="${2:-plain}"
+    local format="$2"
     if [ ! -f "$file" ]; then
         echo "Error: File '$file' not found"
         return 1
     fi
 
-    python3 ~/bin/netpaste.py -s --format="$format" < "$file"
+    if [ -n "$format" ]; then
+        python3 ~/bin/netpaste.py -s --format="$format" < "$file"
+    else
+        python3 ~/bin/netpaste.py -s --format-for="$file" < "$file"
+    fi
 }
 
 # npd - Send current directory to NetPaste file explorer
@@ -175,7 +181,8 @@ npf README.md
 npf script.py
 
 # Formatted: also sends HTML and RTF copies, for Slack, Gmail, Docs, Word
-npf notes.md markdown
+npf notes.md             # markdown, from the extension
+npf review.md slack      # a .md file written in Slack markup
 npf review.txt slack
 cat page.html | np --format=html
 
@@ -238,7 +245,7 @@ export PATH="$HOME/bin:$PATH"
 np() { if [ -t 0 ]; then echo "Error: np requires piped input"; echo "Usage: echo 'text' | np [--format=markdown|slack|html]"; echo "       cat file.txt | np"; echo "       ps aux | np"; return 1; fi; python3 ~/bin/netpaste.py -s "$@"; }
 
 # npf - Send file contents to NetPaste
-npf() { if [ $# -eq 0 ]; then echo "Usage: npf <filename> [plain|markdown|slack|html]"; echo "Send file contents to NetPaste clipboard; a format other than plain also sends HTML and RTF copies"; return 1; fi; local file="$1"; local format="${2:-plain}"; if [ ! -f "$file" ]; then echo "Error: File '$file' not found"; return 1; fi; python3 ~/bin/netpaste.py -s --format="$format" < "$file"; }
+npf() { if [ $# -eq 0 ]; then echo "Usage: npf <filename> [plain|markdown|slack|html]"; echo "Send file contents to NetPaste clipboard; the format defaults from the extension (.md markdown, .html html, else plain); one other than plain also sends HTML and RTF copies"; return 1; fi; local file="$1"; local format="$2"; if [ ! -f "$file" ]; then echo "Error: File '$file' not found"; return 1; fi; if [ -n "$format" ]; then python3 ~/bin/netpaste.py -s --format="$format" < "$file"; else python3 ~/bin/netpaste.py -s --format-for="$file" < "$file"; fi; }
 
 # npd - Send current directory to NetPaste file explorer
 npd() { local dir="${1:-.}"; python3 ~/bin/netpaste.py --explorer="$dir"; }

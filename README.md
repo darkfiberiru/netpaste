@@ -206,10 +206,10 @@ source client/.zshrc.np  # or add to your .zshrc/.bashrc
 uv tool install --from /path/to/net-paste netpaste-mcp
 
 # Add to Claude Code (tested and verified)
-claude mcp add -s user netpaste -- uvx --from /path/to/net-paste netpaste-mcp
+claude mcp add -s user netpaste -- uvx --refresh-package netpaste-mcp --from /path/to/net-paste netpaste-mcp
 
 # Or install with pip
-pip install 'mcp[cli]' cryptography
+pip install 'mcp[cli,skills]' cryptography
 cd /path/to/net-paste
 pip install -e .
 
@@ -243,8 +243,8 @@ npnotify "Build completed"
 npurl https://example.com
 
 # Formatted text: also puts HTML and RTF copies on the clipboard
-npf notes.md markdown
-npf review.txt slack
+npf notes.md                   # markdown, from the extension
+npf review.md slack            # a .md file written in Slack markup
 some-tool --html | np --format=html
 ```
 
@@ -258,8 +258,14 @@ HTML and RTF, and each app pastes the richest one it understands. Slack, Gmail
 and Google Docs in a browser take the HTML; Word, Outlook and WordPad take the
 HTML or the RTF. The client does the conversion; the server only stores the copies.
 
-The format is never guessed, because the same marks mean different things:
-`*x*` is bold in Slack markup but italic in markdown.
+The format is never guessed from the text, because the same marks mean different
+things: `*x*` is bold in Slack markup but italic in markdown. Files are the one
+exception: `npf` and the MCP `send_file_to_clipboard` take the format from the
+extension when none is given (`.md` and `.markdown` markdown, `.html` and `.htm`
+html, anything else plain), so `npf notes.md` pastes formatted. Give the format
+when the extension is wrong, e.g. `npf review.md slack` for a `.md` file written
+in Slack markup. Without markdown-it-py, `npf` sends `.md` files as plain text
+and says so. The CLI flag behind this is `--format-for <filename>`.
 
 For formatted text the paste dialog on Windows opens on the **Formatted** tab,
 which shows the text as it will paste and can be edited like a small word
@@ -375,7 +381,7 @@ for Claude Code). The **Windows desktop** runs the server.
 | `npgit`, `send_git_output` | `git` |
 | Shell aliases | zsh or bash, sourcing `client/.zshrc.np` |
 | `--format markdown` | `markdown-it-py` (`apt install python3-markdown-it`; installed for you with the MCP server). `slack` and `html` need nothing extra |
-| MCP server | Python 3.10+, `mcp[cli]>=2.3,<3` (installed for you by `uv`/`uvx` or `pip install -e .`), the [Claude Code](https://claude.com/claude-code) CLI, and [`uv`](https://docs.astral.sh/uv/) for the recommended install |
+| MCP server | Python 3.10+, `mcp[cli,skills]>=2.4,<3` (installed for you by `uv`/`uvx` or `pip install -e .`), the [Claude Code](https://claude.com/claude-code) CLI, and [`uv`](https://docs.astral.sh/uv/) for the recommended install |
 
 ### Windows desktop (server side)
 

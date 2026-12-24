@@ -24,6 +24,7 @@ import pwd
 import stat
 import tempfile
 from html.parser import HTMLParser
+import importlib.util
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -978,6 +979,21 @@ QUOTE_STYLE = 'border-left:3px solid #ccc;margin:0 0 0 4px;padding-left:10px;col
 class FormatError(ValueError):
     """Text that cannot be converted to the requested clipboard format"""
 
+# What a file is taken to be written in when it is sent without a format (npf,
+# send_file_to_clipboard). Only the extension is looked at, so a .md file written in
+# Slack markup still needs format 'slack'
+FORMAT_BY_EXTENSION = {'.md': 'markdown', '.markdown': 'markdown', '.html': 'html', '.htm': 'html'}
+
+def format_for_filename(name):
+    """(format, note) for a file sent without a format, from its extension. Markdown
+    falls back to plain, with a note saying so, when markdown-it-py is not installed:
+    a guessed format should not turn a send that used to work into an error."""
+    fmt = FORMAT_BY_EXTENSION.get(os.path.splitext(name)[1].lower(), 'plain')
+    if fmt == 'markdown' and importlib.util.find_spec('markdown_it') is None:
+        return 'plain', (f"{name}: sent as plain text; formatted markdown needs markdown-it-py "
+                         "(sudo apt install python3-markdown-it)")
+    return fmt, None
+
 def style_html(fragment):
     """Add the inline styles above to code, code blocks and quotes"""
     fragment = re.sub(r'<code(?=[ >])', f'<code style="{CODE_STYLE}"', fragment)
@@ -1517,15 +1533,24 @@ def run_mcp_server():
         print("Install with: pip install 'mcp[cli]>=2'", file=sys.stderr)
         exit(1)
     
+    # Skills for the np* commands (client/skills/<name>/SKILL.md), served over the MCP
+    # Skills extension so every Claude Code session with this server gets them. The
+    # extension is in beta in the SDK; without it the tools are still served
+    extensions = []
+    try:
+        from mcp.extensions.skills.server import Skills
+        extensions.append(Skills(Path(__file__).resolve().parent / 'skills'))
+    except Exception as e:
+        print(f"NetPaste skills not served: {e}", file=sys.stderr)
+
     # Create MCPServer instance
     mcp = MCPServer(
         "NetPaste",
+        extensions=extensions,
         instructions=(
             "NetPaste MCP Server - Send data to Windows clipboard and control Windows applications from Linux/WSL. "
             "The user may refer to tools by their shell alias names:\n"
-            "  np / npf       -> send_to_clipboard / send_file_to_clipboard "
-            "(format='markdown', 'slack' or 'html' for text that should paste formatted, "
-            "e.g. into Slack, Gmail or Docs; the format the text is written in, never guessed)\n"
+            "  np / npf       -> send_to_clipboard / send_file_to_clipboard\n"
             "  npd            -> open_explorer\n"
             "  npo            -> open_file_with_default\n"
             "  npcode         -> open_in_vscode\n"
@@ -1540,7 +1565,15 @@ def run_mcp_server():
             "  npget          -> get_text_input_from_server\n"
             "  npgetfile      -> get_file_from_server_to_current_dir\n"
             "When the user says something like 'npd this directory' or 'np that output', "
-            "use the corresponding MCP tool."
+            "use the corresponding MCP tool, not the netpaste.py command line.\n"
+            "Formatting: text written in markdown or Slack markup that will be pasted into "
+            "email, Slack, Google Docs, Word or Outlook needs format='markdown' or 'slack' "
+            "(or 'html'), or it pastes as raw marks. Pick the format the text is written in, "
+            "from its content: *x* is bold in Slack markup but italic in markdown. Code, logs, "
+            "commands and anything going to a terminal or editor stay 'plain'. To send part of a "
+            "file (only the body under a header, say), read it and pass that text to "
+            "send_to_clipboard with a format. send_file_to_clipboard without a format takes it "
+            "from the extension (.md markdown, .html html, else plain)."
         )
     )
     
@@ -1556,11 +1589,14 @@ def run_mcp_server():
     def send_to_clipboard(text: str, format: Literal['plain', 'markdown', 'slack', 'html'] = 'plain') -> str:
         """Send text to Windows clipboard via NetPaste.
 
-        format: 'plain' (default) puts only the text on the clipboard. 'markdown',
-        'slack' (Slack mrkdwn: *bold*, _italic_, `code`, > quote, <url|label>) and
-        'html' also put HTML and RTF copies there, so Slack, Gmail, Google Docs, Word
-        and Outlook paste it formatted. Pick the format the text is written in:
-        *x* is bold in Slack markup but italic in markdown."""
+        format: what the text is written in. 'plain' (default) puts only the text on
+        the clipboard: right for code, logs, commands and anything pasted into a terminal
+        or editor. 'markdown', 'slack' (Slack mrkdwn: *bold*, _italic_, `code`, > quote,
+        <url|label>) and 'html' also put HTML and RTF copies there, so Slack, Gmail,
+        Google Docs, Word and Outlook paste it formatted; without one, markdown prose
+        pastes into those apps as raw marks. Decide from the content: *x* is bold in
+        Slack markup but italic in markdown. Use this tool, with a format, to send part
+        of a file."""
         target_ip = current_ip()
         if not target_ip and not candidate_addresses():
             return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
@@ -1575,9 +1611,11 @@ def run_mcp_server():
         return "Failed to send text to clipboard"
     
     @mcp.tool()
-    def send_file_to_clipboard(file_path: str, format: Literal['plain', 'markdown', 'slack', 'html'] = 'plain') -> str:
+    def send_file_to_clipboard(file_path: str, format: Optional[Literal['plain', 'markdown', 'slack', 'html']] = None) -> str:
         """Send file contents to Windows clipboard. format is as for send_to_clipboard:
-        the format the file is written in ('plain', 'markdown', 'slack' or 'html')."""
+        what the file is written in. Left out, it comes from the extension (.md and
+        .markdown markdown, .html and .htm html, anything else plain); pass it when the
+        extension is wrong, e.g. 'slack' for a .md file written in Slack markup."""
         target_ip = current_ip()
         if not target_ip and not candidate_addresses():
             return "Error: Could not determine the desktop's address (no mosh, Zellij or SSH login found). Set NETPASTE_IP."
@@ -1585,12 +1623,17 @@ def run_mcp_server():
         try:
             with open(file_path, 'r') as f:
                 content = f.read()
+            note = None
+            if format is None:
+                format, note = format_for_filename(file_path)
             try:
                 clipboard_content(content, format)
             except FormatError as e:
                 return f"Error: {e}"
             if paste_text(content, target_ip, default_port, format):
                 suffix = '' if format == 'plain' else f' as {format}'
+                if note:
+                    suffix += f' ({note})'
                 return f"Successfully sent contents of {file_path} ({len(content)} characters) to clipboard{suffix}"
             return f"Failed to send contents of {file_path} to clipboard"
         except FileNotFoundError:
@@ -1856,10 +1899,15 @@ Examples:
     parser.add_argument('-i', '--ip', default=os.environ.get('NETPASTE_IP'),
                        help='Desktop address (default: NETPASTE_IP, else the newest mosh, Zellij or SSH '
                             'login; addresses that do not answer are skipped for older ones)')
-    parser.add_argument('-F', '--format', choices=CLIPBOARD_FORMATS, default='plain',
+    parser.add_argument('-F', '--format', choices=CLIPBOARD_FORMATS, default=None,
                        help='What the pasted text is written in (with -t, -s or piped input). '
                             'markdown, slack and html also put HTML and RTF copies on the clipboard, '
-                            'so Slack, Gmail, Docs, Word and Outlook paste it formatted (default: plain)')
+                            'so Slack, Gmail, Docs, Word and Outlook paste it formatted (default: plain, '
+                            'or from --format-for)')
+    parser.add_argument('--format-for', metavar='FILENAME',
+                       help='Without --format, take the format from this file name\'s extension: '
+                            '.md markdown (plain, with a note, if markdown-it-py is missing), '
+                            '.html html, anything else plain. npf passes the file it sends')
     parser.add_argument('-p', '--port', type=int, default=DEFAULT_PORT,
                        help=f'Port number (default: {DEFAULT_PORT})')
     parser.add_argument('-v', '--verbose', action='store_true',
@@ -1903,6 +1951,12 @@ Examples:
                              help='Show file selector on server and save selected file to directory (default: current directory)')
 
     args = parser.parse_args()
+    if args.format is None:
+        args.format = 'plain'
+        if args.format_for:
+            args.format, note = format_for_filename(args.format_for)
+            if note:
+                print(note, file=sys.stderr)
     
     # If MCP mode is requested, run MCP server instead
     if args.mcp or args.transport == 'stdio':

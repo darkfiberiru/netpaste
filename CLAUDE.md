@@ -141,7 +141,7 @@ Pairing storage (protocol v2):
 ### Python Client/Server
 - Python 3.10+ for the installed package (required by `mcp` 2.x)
 - `cryptography` (required by the client for v2 encryption; optional only for the v1 Linux server)
-- `mcp[cli]` 2.x (for MCP server mode; uses `mcp.server.mcpserver.MCPServer`)
+- `mcp[cli,skills]` 2.4+ (for MCP server mode; uses `mcp.server.mcpserver.MCPServer`, and the skills extra for serving skills)
 
 ### Platform-Specific
 - Windows: PowerShell 5.1+ or 7+ (restart relaunches the same host via `(Get-Process -Id $PID).Path`), .NET Framework; inbound firewall rule for the port if connections are blocked (often not needed); VS Code `code` on PATH for `npcode`
@@ -153,9 +153,11 @@ Pairing storage (protocol v2):
 
 The Python client doubles as an MCP server. The authoritative list of tools and their shell-alias mapping (np, npd, npcode, npgit, …) lives in the MCPServer `instructions=` string in `client/netpaste.py::run_mcp_server` — loaded into Claude's context automatically when the MCP is connected. Individual tool definitions are the `@mcp.tool()` functions in the same file.
 
+The server also serves skills for the np* commands (np, npf, npd, npo, npcode, npurl, npr) from `client/skills/<name>/SKILL.md`, over the MCP Skills extension (`mcp.extensions.skills.Skills`, needs the `mcp[skills]` extra for PyYAML). Claude Code shows them as `netpaste:np` and so on. They call the MCP tools, not the CLI, and carry the guidance on when to pass `format`. Quote each `description:` in the frontmatter: an unquoted `: ` in it makes the YAML invalid, and then no skill is served. A skill folder is package data. uvx reuses its cached build of this package until the dependencies change, so a change to a skill or to `client/*.py` reaches the MCP server only with `uvx --refresh-package netpaste-mcp` (the `cache-keys` in `pyproject.toml` do not trigger a rebuild in uv 0.8). `send_file_to_clipboard` and the CLI's `--format-for` (used by `npf`) take the format from the file extension when none is given (`format_for_filename()`).
+
 Register with Claude Code (user scope so it's available in every project):
 ```bash
-claude mcp add -s user netpaste -- uvx --from /path/to/netpaste netpaste-mcp
+claude mcp add -s user netpaste -- uvx --refresh-package netpaste-mcp --from /path/to/netpaste netpaste-mcp
 ```
 
 The user's `~/.zshrc` has a `deploy_netpaste_mcp` alias that runs the above (following the repo's `deploy_<name>_mcp` convention).
